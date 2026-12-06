@@ -25,7 +25,7 @@ modeled by the runtime.
 |---|---|
 | ![Sonic 1 Green Hill Zone](screenshots/sonic1-green-hill-zone.png) | ![Sonic Blast gameplay](screenshots/sonicblast-gameplay.png) |
 
-*Recompiled native builds (no emulator), captured running the original ROMs.*
+*Recompiled Z80 builds with emulated VDP and PSG, captured with the original ROMs supplied at runtime.*
 
 The [assisted coverage pass](COVERAGE.md) extends the original opening tests to
 29 Sonic 1 routes and all 30 Sonic Blast act/character combinations, with zero
