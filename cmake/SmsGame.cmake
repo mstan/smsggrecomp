@@ -1,5 +1,9 @@
 include_guard(GLOBAL)
 
+# The runtime contains C++ service adapters. Language initialization must stay
+# at directory scope so C-only title projects retain compiler feature metadata.
+enable_language(CXX)
+
 # The game owns game.toml; generated artifacts live in the build tree. This framework owns every
 # build input and generation step shared by SMS/GG hosts.
 function(sms_add_game TARGET)
@@ -57,7 +61,6 @@ function(sms_add_game TARGET)
         include("${_engine}/external/recomp-ui/recomp_ui.cmake")
     endif()
     if(NOT TARGET smsgg_runtime)
-        enable_language(CXX)
         set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
         set(SEGA_PSG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(RECOMP_INPUT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
