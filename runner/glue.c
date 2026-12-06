@@ -781,15 +781,10 @@ void sms_sync(void){
 
 void sms_halt(void){
     g_z80.halted = true;
-    long guard = 0;
     while (g_z80.halted){
         g_z80.cyc = (g_sync_deadline > g_z80.cyc) ? g_sync_deadline
                                                   : g_z80.cyc + SMS_CYC_PER_LINE;
         sms_sync();                      /* may take_irq -> clears halted */
-        if (++guard > 4 * SMS_LINES_PER_FRAME * 1000){  /* ~1000 frames: bail */
-            g_z80.halted = false;
-            break;
-        }
     }
 }
 
@@ -894,10 +889,6 @@ static void hybrid_interpret(uint16_t addr){
     const uint16_t entry_sp = g_hz.sp;
     sms_enter(addr);                     /* record the hybrid target in the ring */
 
-    /* ~16M-instruction backstop: the routine should return long before this;
-     * tripping it means a real stall, not normal work. */
-    const long guard_max = 16L*1000L*1000L;
-    long guard = 0;
     /* Stop when the routine RETs out of its entry frame. We track explicit
      * CALL/RST/interrupt depth and only test at a taken RET:
      *   depth>0                         -> internal return, depth--
@@ -934,11 +925,6 @@ static void hybrid_interpret(uint16_t addr){
             if (depth > 0) depth--;
             else if (g_hz.sp > entry_sp) break;           /* returned to entry caller */
             /* else: push;jp(hl) continuation return -> keep interpreting */
-        }
-        if (++guard >= guard_max){
-            fprintf(stderr, "[hybrid] guard tripped: addr=%04X pc=%04X sp=%04X "
-                    "(entry_sp=%04X depth=%d)\n", addr, g_hz.pc, g_hz.sp, entry_sp, depth);
-            break;
         }
     }
     state_from_hz();
@@ -1185,9 +1171,7 @@ void sms_dispatch_miss(uint16_t addr){
         }
     }
 
-    fprintf(stderr,"[HLE coverage] unsupported native target %04X; stopped\n",addr);
-    if(g_running)longjmp(g_quit_env,2);
-    abort();
+    hybrid_interpret(addr);
 }
 
 /* ====================== lifecycle ====================== */
@@ -1395,18 +1379,41 @@ void glue_mod_finish(int committed){
 }
 
 
+/* Comparable guest-time counters, including CPU waiting; these are not host
+ * timing measurements or instruction counts. Account fallback work before a
+ * frame callback can unwind it, so the default exit report sees that work. */
+static uint64_t interpreted_cycles(void){
+    return g_interpreter_only ? g_elapsed_cyc : g_hybrid_cyc;
+}
+
+void glue_print_execution_share(void){
+    uint64_t interpreted = interpreted_cycles();
+    uint64_t native = g_elapsed_cyc - interpreted;
+    double scale = g_elapsed_cyc ? 100.0 / (double)g_elapsed_cyc : 0.0;
+    fprintf(stderr,"[NATIVE-SHARE] processor=Z80 unit=guest-cycles native=%llu interpreted=%llu "
+                   "native_pct=%.6f interpreted_pct=%.6f fallback_calls=%llu dispatch_misses=%d\n",
+            (unsigned long long)native,(unsigned long long)interpreted,
+            (double)native*scale,(double)interpreted*scale,
+            (unsigned long long)g_hybrid_calls,g_miss_count);
+    fprintf(stderr,"[PATH-AUDIT] vdp=emulated-software-scanlines psg=emulated-synthesis\n");
+}
+
 bool glue_write_report(const char *path){
     FILE *f = fopen(path,"w");
     if (!f) return false;
-    uint64_t interpreted = g_interpreter_only ? g_elapsed_cyc : g_hybrid_cyc;
+    uint64_t interpreted = interpreted_cycles();
+    double scale = g_elapsed_cyc ? 100.0 / (double)g_elapsed_cyc : 0.0;
     fprintf(f,"{\"schema\":1,\"rom_crc32\":\"%08x\",\"rom_size\":%llu,"
               "\"frame\":%llu,\"execution\":\"%s\",\"total_cycles\":%llu,"
               "\"interpreted_cycles\":%llu,\"native_cycles\":%llu,"
-              "\"fallback_calls\":%llu,\"dispatch_misses\":%d,\"banks\":[%d,%d,%d]}\n",
+              "\"fallback_calls\":%llu,\"dispatch_misses\":%d,\"banks\":[%d,%d,%d],"
+              "\"share_unit\":\"guest-cycles\",\"native_percent\":%.6f,\"interpreted_percent\":%.6f,"
+              "\"vdp_execution\":\"emulated-software-scanlines\",\"psg_execution\":\"emulated-synthesis\"}\n",
             g_rom_crc,(unsigned long long)g_rom_size,(unsigned long long)g_frame,
             g_interpreter_only?"interpreter":"host-native",(unsigned long long)g_elapsed_cyc,
             (unsigned long long)interpreted,(unsigned long long)(g_elapsed_cyc-interpreted),
-            (unsigned long long)g_hybrid_calls,g_miss_count,g_bank[0],g_bank[1],g_bank[2]);
+            (unsigned long long)g_hybrid_calls,g_miss_count,g_bank[0],g_bank[1],g_bank[2],
+            (double)(g_elapsed_cyc-interpreted)*scale,(double)interpreted*scale);
     bool ok = !ferror(f); return fclose(f)==0 && ok;
 }
 

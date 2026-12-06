@@ -477,8 +477,9 @@ int main(int argc, char **argv){
                 (unsigned long long)glue_frame_count());
     fprintf(stderr,"[runner] stopped after %llu frames; dispatch misses: %d\n",
             (unsigned long long)glue_frame_count(), glue_dispatch_miss_count());
+    glue_print_execution_share();
     bool services_ok=sms_services_close();
-    bool ok=services_ok&&!coverage_route_failed()&&glue_dispatch_miss_count()==0;
+    bool ok=services_ok&&!coverage_route_failed();
     if (report && !glue_write_report(report))ok=false;
     coverage_route_close();
     return ok?0:1;

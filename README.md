@@ -93,8 +93,12 @@ consumed by Sega Genesis Recomp's sound-CPU backend.
 **The rest of the machine is not recompiled** — VDP rendering, the SN76489
 PSG, controller/system ports, and the Sega/Codemasters mapper all run in the
 runner. Same model as the sibling projects: recompile the CPU, emulate the
-silicon. Computed jumps outside generated coverage stop with an explicit native
-coverage error. Production play never enters an interpreter fallback.
+silicon. Computed jumps outside generated coverage use the linked Z80
+interpreter on the same live bus, then return to compiled code when the routine
+returns. Each fallback is counted. The default exit report prints native and
+interpreted shares in guest cycles, including CPU waiting; these are not host
+timings or instruction counts. Optional `--report` JSON carries the same counts
+and percentages. VDP software scanlines and PSG synthesis remain emulation.
 
 Key pieces:
 - **Shared `z80-recomp-core` decoder** — full Z80 ISA decode incl. the `CB`/`ED`/`DD`/`FD`/

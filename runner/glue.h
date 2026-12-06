@@ -101,6 +101,7 @@ uint32_t glue_rom_crc32(void);
  * before the next guest instruction. Nonzero requests a clean run stop. */
 void glue_set_boundary_callback(int (*cb)(uint64_t frame));
 bool glue_write_report(const char *path);
+void glue_print_execution_share(void);
 /* Native viewport PNG plus WRAM/VRAM/CRAM/register planes and execution JSON. */
 bool glue_capture(const char *prefix);
 
