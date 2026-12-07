@@ -49,6 +49,7 @@ Copy-Notice (Join-Path $framework 'external/z80-recomp-core/LICENSES/SUPERZAZU-M
 Copy-Notice (Join-Path $framework 'runner/external/superzazu/LICENSE') 'superzazu-MIT.txt'
 $ui=Join-Path $framework 'external/recomp-ui'
 Copy-Notice (Join-Path $ui 'assets/common/fonts/NOTICE.md') 'launcher-fonts-NOTICE.md'
+Copy-Notice (Join-Path $ui 'assets/common/img/NOTICE.md') 'launcher-images-NOTICE.md'
 Copy-Notice (Join-Path $ui 'src/third_party/imgui/LICENSE.txt') 'imgui-LICENSE.txt'
 # These vendored sources carry their complete embedded license notices.
 foreach($source in @('tinyfiledialogs.c','stb_image.h','stb_image_write.h','stb_truetype.h','gl_core_3_1.h')){
@@ -61,20 +62,25 @@ $runtimePackages=@{
     'libbz2-1.dll'='bzip2';'libbrotlidec.dll'='brotli';'libbrotlicommon.dll'='brotli';
     'libiconv-2.dll'='libiconv';'libintl-8.dll'='gettext-runtime'
 }
-foreach($dll in Get-Content -LiteralPath (Join-Path $stage 'runtime-dependencies.txt')){
-    if(!$dll){continue}
-    $directory=if($RuntimeNoticeDirs.ContainsKey($dll)){$RuntimeNoticeDirs[$dll]}elseif($runtimePackages.ContainsKey($dll)){Join-Path $Sdl "share/licenses/$($runtimePackages[$dll])"}else{throw "Supply -RuntimeNoticeDirs for dependency $dll"}
-    if(!(Test-Path -LiteralPath $directory -PathType Container)){throw "Missing runtime license directory: $directory"}
-    $files=@(Get-ChildItem -LiteralPath $directory -File -Recurse)
-    if(!$files.Count){throw "Empty runtime license directory: $directory"}
+function Copy-NoticeDirectory([string]$Directory,[string]$Label){
+    if(!(Test-Path -LiteralPath $Directory -PathType Container)){throw "Missing runtime license directory: $Directory"}
+    $files=@(Get-ChildItem -LiteralPath $Directory -File -Recurse)
+    if(!$files.Count){throw "Empty runtime license directory: $Directory"}
     foreach($file in $files){
         if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Reparse point in runtime notices'}
-        $relative=$file.FullName.Substring(([IO.Path]::GetFullPath($directory)).TrimEnd('\','/').Length+1)
-        $destination=Join-Path $stage "licenses/runtime-$dll/$relative"
+        $relative=$file.FullName.Substring(([IO.Path]::GetFullPath($Directory)).TrimEnd('\','/').Length+1)
+        $destination=Join-Path $stage "licenses/runtime-$Label/$relative"
         [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
         Copy-Item -LiteralPath $file.FullName -Destination $destination
     }
 }
+foreach($dll in Get-Content -LiteralPath (Join-Path $stage 'runtime-dependencies.txt')){
+    if(!$dll){continue}
+    $directory=if($RuntimeNoticeDirs.ContainsKey($dll)){$RuntimeNoticeDirs[$dll]}elseif($runtimePackages.ContainsKey($dll)){Join-Path $Sdl "share/licenses/$($runtimePackages[$dll])"}else{throw "Supply -RuntimeNoticeDirs for dependency $dll"}
+    Copy-NoticeDirectory $directory $dll
+}
+# The MinGW-w64 CRT startup code and libmingwex are linked statically into the exe.
+Copy-NoticeDirectory (Join-Path $Sdl 'share/licenses/crt') 'mingw-w64-crt'
 $readme=(Get-Content -LiteralPath (Required (Join-Path $ProjectRoot 'packaging/README.txt.in')) -Raw).Replace('@VERSION@',$version).Replace('@EXE@',$exe)
 if($readme -match '@[A-Z_]+@'){throw 'Unexpanded README token'}
 [IO.File]::WriteAllText((Join-Path $stage 'README.txt'),$readme,$utf8)
