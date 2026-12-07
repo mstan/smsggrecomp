@@ -574,7 +574,12 @@ void cg_emit(const SmsRom *rom, const FuncList *fl, const GameConfig *cfg, const
  * manifest or guessed function boundary is needed, and runtime performs no
  * opcode fetch/decode. The host should validate the uploaded image CRC before
  * enabling this backend and retain an interpreter fallback for a different or
- * self-modified driver image. */
+ * self-modified driver image.
+ *
+ * Each PC is its own small static function and <prefix>_step() indexes a
+ * constant table by PC. One switch holding every PC made a single function of
+ * hundreds of thousands of lines, the slowest and largest unit to compile;
+ * the per-PC bodies, guards, miss calls and dispatch result are unchanged. */
 
 /* The provider owns explicit-PC instruction lowering; this consumer owns
  * image alternatives, guards and whole-image dispatch assembly. */
@@ -649,12 +654,10 @@ void cg_emit_flat_step(const SmsRom *rom, const GameConfig *cfg,
         " * Flat Z80 AOT dispatch: one decoded instruction per call. */\n"
         "#include \"%s_step.h\"\n\n"
         "const uint32_t %s_code_crc32 = 0x%08Xu;\n"
-        "const uint32_t %s_code_size = 0x%X;\n\n"
-        "void %s_step(void)\n"
-        "{\n"
-        "    Z80State *s = &g_z80;\n"
-        "    switch (s->pc) {\n",
-        pfx, pfx, pfx, rom->crc32, pfx, (unsigned)image_size, pfx);
+        "const uint32_t %s_code_size = 0x%X;\n\n",
+        pfx, pfx, pfx, rom->crc32, pfx, (unsigned)image_size);
+    unsigned char *present = (unsigned char *)calloc(image_size ? image_size : 1, 1);
+    if (!present) { fclose(scratch); fclose(o); fprintf(stderr, "[cg_flat] out of memory\n"); exit(1); }
 
     const SmsRom *images[9];
     images[0] = rom;
@@ -680,7 +683,7 @@ void cg_emit_flat_step(const SmsRom *rom, const GameConfig *cfg,
         }
         if (unique_count == 0) continue;
         uint16_t addr = (uint16_t)a;
-        fprintf(o, "    case 0x%04X: { /* %s", addr, decoded[0].text);
+        fprintf(o, "static void %s_at_%04X(Z80State *s)\n{ /* %s", pfx, addr, decoded[0].text);
         if (unique_count > 1) fprintf(o, " (+%d variant%s)", unique_count - 1,
                                       unique_count == 2 ? "" : "s");
         fprintf(o, " */\n");
@@ -703,17 +706,27 @@ void cg_emit_flat_step(const SmsRom *rom, const GameConfig *cfg,
             for (int u = 0; u < unique_count; ++u)
                 emit_flat_match(o, scratch, &decoded[u], addr);
         }
-        fprintf(o, "        sms_dispatch_miss(0x%04X);\n        return;\n    }\n", addr);
+        fprintf(o, "        sms_dispatch_miss(0x%04X);\n        return;\n}\n", addr);
+        present[a] = 1;
         emitted++;
         alternatives += (unsigned)(unique_count - 1);
     }
 
+    fprintf(o, "\nstatic void (*const %s_pc_table[0x%X])(Z80State *) = {\n",
+            pfx, (unsigned)(image_size ? image_size : 1));
+    for (size_t a = 0; a < image_size; ++a)
+        if (present[a]) fprintf(o, "    [0x%04X] = %s_at_%04X,\n", (unsigned)a, pfx, (unsigned)a);
     fprintf(o,
-        "    default:\n"
-        "        sms_dispatch_miss(s->pc);\n"
-        "        return;\n"
-        "    }\n"
-        "}\n");
+        "};\n\n"
+        "void %s_step(void)\n"
+        "{\n"
+        "    Z80State *s = &g_z80;\n"
+        "    void (*op)(Z80State *) = (unsigned)s->pc < 0x%Xu ? %s_pc_table[s->pc] : 0;\n"
+        "    if (op) { op(s); return; }\n"
+        "    sms_dispatch_miss(s->pc);\n"
+        "}\n",
+        pfx, (unsigned)image_size, pfx);
+    free(present);
     fclose(scratch);
     fclose(o);
 

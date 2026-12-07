@@ -29,6 +29,11 @@ if(MSVC)
 else()
     target_compile_options(SmsRecomp PRIVATE -Wall -Wextra)
 endif()
+if(MINGW)
+    # Same sources, same executable bytes: consumers key generated output on
+    # this executable's hash, so the PE link time must not enter it.
+    target_link_options(SmsRecomp PRIVATE "-Wl,--no-insert-timestamp")
+endif()
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     include(CTest)
