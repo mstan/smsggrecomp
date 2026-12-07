@@ -1,4 +1,9 @@
-# SMS/GG host HLE and faithful 16x rendering
+# SMS/GG compiled CPU, emulated VDP/PSG and faithful 16x rendering
+
+The VDP tile-row/scanline renderer and PSG synthesis below emulate the hardware,
+including their batched paths. Historical uses of "native" for their output or
+implementation do not mean those devices have been replaced by HLE. The current
+player also retains the counted Z80 interpreter for native-dispatch misses.
 
 Owner-approved scope, 2026-11-01: shared engine, Sonic the Hedgehog SMS and
 Sonic Blast GG. Tracking: `beads-xecp.1.6`, related to `beads-2wy8.1`.

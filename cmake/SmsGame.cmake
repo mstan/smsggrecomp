@@ -1,6 +1,10 @@
 include_guard(GLOBAL)
 
-# The game owns game.toml and generated artifacts; this framework owns every
+# The runtime contains C++ service adapters. Language initialization must stay
+# at directory scope so C-only title projects retain compiler feature metadata.
+enable_language(CXX)
+
+# The game owns game.toml; generated artifacts live in the build tree. This framework owns every
 # build input and generation step shared by SMS/GG hosts.
 function(sms_add_game TARGET)
     set(_engine "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
@@ -25,7 +29,7 @@ function(sms_add_game TARGET)
     if(NOT SMSGG_OPTIMIZATION MATCHES "^O[123]$")
         message(FATAL_ERROR "SMSGG_OPTIMIZATION must be O1, O2 or O3")
     endif()
-    set(_gen "${CMAKE_CURRENT_SOURCE_DIR}/generated")
+    set(_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
     set(_sources "${_gen}/${_prefix}_full.c" "${_gen}/${_prefix}_dispatch.c" "${_gen}/${_prefix}_layout.c")
     if(SMSGG_REGENERATE)
         if(NOT EXISTS "${SMSGG_ROM}")
@@ -40,7 +44,8 @@ function(sms_add_game TARGET)
         endif()
         add_custom_command(OUTPUT ${_sources}
             BYPRODUCTS "${_gen}/${_prefix}_funcs.h"
-            COMMAND "$<TARGET_FILE:SmsRecomp>" "${SMSGG_ROM}" --game "${_config}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_gen}"
+            COMMAND "$<TARGET_FILE:SmsRecomp>" "${SMSGG_ROM}" --game "${_config}" --output-dir "${_gen}"
             DEPENDS SmsRecomp ${_deps}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
     else()
@@ -56,7 +61,6 @@ function(sms_add_game TARGET)
         include("${_engine}/external/recomp-ui/recomp_ui.cmake")
     endif()
     if(NOT TARGET smsgg_runtime)
-        enable_language(CXX)
         set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
         set(SEGA_PSG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
         set(RECOMP_INPUT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
