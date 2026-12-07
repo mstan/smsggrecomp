@@ -4,6 +4,16 @@ include_guard(GLOBAL)
 # at directory scope so C-only title projects retain compiler feature metadata.
 enable_language(CXX)
 
+# Released binaries must not carry the builder's checkout or build paths
+# (__FILE__ strings such as the TOML parser's error locations). Later maps win,
+# so the engine and build-tree maps override the enclosing project map.
+get_filename_component(_smsgg_engine_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=./"
+        "-ffile-prefix-map=${_smsgg_engine_root}/=smsggrecomp/"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}/=build/")
+endif()
+
 # The game owns game.toml; generated artifacts live in the build tree. This framework owns every
 # build input and generation step shared by SMS/GG hosts.
 function(sms_add_game TARGET)
