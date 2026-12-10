@@ -18,6 +18,8 @@ the runtime pauses immediately after the route's final frame. Routes prepare
 at launch; Restart relaunches through normal Play. A case without a route pauses
 after its first presented frame and reports `cold_start`.
 
+Host input stays suppressed through route completion and the prepared pause,
+including any frames between the route's last event and its requested stop.
 Resume releases route/script input providers, button overrides and pending
 step/pause requests before reporting live input. Early Resume abandons pending
 preparation and reports `cold_start`, never `route_done`. Capture uses the real
