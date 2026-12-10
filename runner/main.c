@@ -24,6 +24,11 @@
 static bool g_automated_input;
 static uint64_t g_route_release;
 static bool g_service_window,g_use_route;
+bool sms_scripted_input_active(void){return g_automated_input||g_use_route;}
+void sms_release_scripted_input(void){
+    g_automated_input=false;g_route_release=0;g_use_route=false;
+    glue_set_input_cb(NULL);glue_set_pad1(0);
+}
 static int runtime_boundary(uint64_t frame){
     if(g_use_route&&coverage_route_frame(frame))return 1;
     if(!g_service_window){sms_services_pad(glue_get_pad1());return sms_services_frame();}
@@ -263,7 +268,13 @@ int main(int argc, char **argv){
         if (strcmp(argv[i],"--frames")==0 && i+1<argc){ frames = strtoull(argv[++i],NULL,0); frames_set = true; }
         else if (strcmp(argv[i],"--launcher")==0) launcher_mode=1;
         else if (strcmp(argv[i],"--no-launcher")==0) launcher_mode=-1;
-        else if (strcmp(argv[i],"--debug-port")==0&&i+1<argc){char *end;unsigned long value=strtoul(argv[++i],&end,10);if(*end||value>65535)return 2;debug_port=(unsigned)value;}
+        else if (strcmp(argv[i],"--debug-port")==0&&i+1<argc){
+#if SMSGG_DEVELOPMENT_BUILD
+            char *end;unsigned long value=strtoul(argv[++i],&end,10);if(*end||value>65535)return 2;debug_port=(unsigned)value;
+#else
+            fprintf(stderr,"Remote diagnostics require a developer build.\n");return 2;
+#endif
+        }
         else if (strcmp(argv[i],"--pause-at")==0&&i+1<argc) pause_at=strtoull(argv[++i],NULL,10);
         else if (strcmp(argv[i],"--show-at-ready")==0) show_at_ready=true;
         else if (strcmp(argv[i],"--status-file")==0&&i+1<argc) status_path=argv[++i];
@@ -328,6 +339,7 @@ int main(int argc, char **argv){
     }
 
     bool is_gg = (force_gg >= 0) ? (force_gg==1) : ends_with(rom, ".gg");
+    if(!sms_standard_review_launch(&route,&pause_at))return 2;
 #ifdef SMSGG_HAVE_GAME_LAYOUT
     is_gg=g_game_spec.platform==GAME_PLATFORM_GG;
     if (force_gg>=0 && (force_gg==1)!=is_gg){
@@ -363,6 +375,9 @@ int main(int argc, char **argv){
         if (g_press_n || !coverage_route_load(route,glue_rom_crc32())) return 2;
         if (frames_set && frames && coverage_route_last_frame()>frames){coverage_route_close();return 2;}
         if (!frames_set&&!want_window)frames=coverage_route_last_frame()+1;
+#if SMSGG_STANDARD_REVIEW
+        if(getenv("RECOMP_REVIEW_ENDPOINT_FILE")&&!pause_at)pause_at=coverage_route_last_frame()+1;
+#endif
     }
     fprintf(stderr,"[runner] loaded %s (%llu bytes), platform=%s, running %s\n",
             rom, (unsigned long long)glue_rom_size(), is_gg?"GG":"SMS",

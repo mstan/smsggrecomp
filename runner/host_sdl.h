@@ -26,6 +26,9 @@ void host_set_capture(const char *dir, int w, int h, uint64_t from, uint64_t to,
 uint32_t host_capture_written(void);
 bool host_dump_gpu(const char *path);
 bool host_uses_gpu(void);
+#if SMSGG_STANDARD_REVIEW
+bool host_capture_presented(const char *path,char *error,size_t size);
+#endif
 
 /* Open a window showing the `crop_w`x`crop_h` region at (`crop_x`,`crop_y`) of
  * the runner's 256x192 ARGB framebuffer, scaled by `scale`. Returns false on

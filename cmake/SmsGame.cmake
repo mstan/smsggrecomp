@@ -8,6 +8,21 @@ enable_language(CXX)
 # (__FILE__ strings such as the TOML parser's error locations). Later maps win,
 # so the engine and build-tree maps override the enclosing project map.
 get_filename_component(_smsgg_engine_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(SMSGG_BUILD_PURPOSE player CACHE STRING "Runtime purpose: player or developer")
+set_property(CACHE SMSGG_BUILD_PURPOSE PROPERTY STRINGS player developer)
+if(NOT SMSGG_BUILD_PURPOSE MATCHES "^(player|developer)$")
+    message(FATAL_ERROR "SMSGG_BUILD_PURPOSE must be player or developer")
+endif()
+set(_smsgg_developer OFF)
+if(SMSGG_BUILD_PURPOSE STREQUAL "developer")
+    set(_smsgg_developer ON)
+endif()
+option(SMSGG_STANDARD_REVIEW "Build the shared developer review endpoint" ${_smsgg_developer})
+if(SMSGG_STANDARD_REVIEW AND NOT _smsgg_developer)
+    message(FATAL_ERROR "Standard review requires SMSGG_BUILD_PURPOSE=developer")
+endif()
+set(RECOMP_DIAGNOSTICS_REVIEW ${SMSGG_STANDARD_REVIEW} CACHE BOOL "Developer review facade" FORCE)
+set(RECOMP_DIAGNOSTICS_BUILD_PURPOSE ${SMSGG_BUILD_PURPOSE} CACHE STRING "Diagnostics purpose" FORCE)
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=./"
         "-ffile-prefix-map=${_smsgg_engine_root}/=smsggrecomp/"
@@ -85,6 +100,27 @@ function(sms_add_game TARGET)
             "${_engine}/runner/coverage_route.c" "${_engine}/runner/video/sms_vdp.c"
             "${_engine}/runner/audio/sn76489.c" "${_engine}/runner/external/superzazu/z80.c")
         target_compile_features(smsgg_runtime PUBLIC c_std_11)
+        target_compile_definitions(smsgg_runtime PRIVATE
+            SMSGG_DEVELOPMENT_BUILD=$<BOOL:${_smsgg_developer}>
+            SMSGG_STANDARD_REVIEW=$<BOOL:${SMSGG_STANDARD_REVIEW}>)
+        if(SMSGG_STANDARD_REVIEW)
+            execute_process(COMMAND git -C "${_engine}" rev-parse HEAD OUTPUT_VARIABLE _smsgg_head OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+            # Refresh the identity after a commit even when the next command
+            # is only cmake --build. Stamp just the callback translation unit.
+            execute_process(COMMAND git -C "${_engine}" rev-parse --git-path HEAD OUTPUT_VARIABLE _smsgg_head_file OUTPUT_STRIP_TRAILING_WHITESPACE)
+            execute_process(COMMAND git -C "${_engine}" symbolic-ref -q HEAD OUTPUT_VARIABLE _smsgg_ref OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(_smsgg_ref)
+                execute_process(COMMAND git -C "${_engine}" rev-parse --git-path "${_smsgg_ref}" OUTPUT_VARIABLE _smsgg_ref_file OUTPUT_STRIP_TRAILING_WHITESPACE)
+            endif()
+            foreach(_identity_file IN ITEMS "${_smsgg_head_file}" "${_smsgg_ref_file}")
+                if(_identity_file)
+                    get_filename_component(_identity_file "${_identity_file}" ABSOLUTE BASE_DIR "${_engine}")
+                    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_identity_file}")
+                endif()
+            endforeach()
+            set_property(SOURCE "${_engine}/runner/services.c" APPEND PROPERTY COMPILE_DEFINITIONS SMSGG_REVIEW_BUILD="${_smsgg_head}")
+            target_link_libraries(smsgg_runtime PUBLIC recomp-diagnostics-core::review)
+        endif()
         target_compile_definitions(smsgg_runtime PRIVATE SMSGG_HAVE_GAME_LAYOUT SMS_NATIVE_HOOKS SMS_NATIVE_DISPATCH SMS_NATIVE_EVENTS SMS_NATIVE_SPANS)
         target_include_directories(smsgg_runtime PUBLIC "${_engine}/runner" "${_engine}/runner/include"
             "${_engine}/recompiler/src"
