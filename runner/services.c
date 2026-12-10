@@ -212,7 +212,12 @@ int sms_services_init(const char *rom,unsigned port,uint64_t stop,bool show,bool
  save_status();return !failed;
 }
 void sms_services_pad(uint8_t mask){if(!override)input=mask;}
-bool sms_services_input_override(void){return override;}
+bool sms_services_input_override(void){
+#if SMSGG_STANDARD_REVIEW
+ if(review&&(review_pending||review_ready))return true;
+#endif
+ return override;
+}
 bool sms_services_fast_prepare(void){return pause_at&&glue_frame_count()<pause_at;}
 int sms_services_frame(void){
  uint64_t frame=glue_frame_count();
