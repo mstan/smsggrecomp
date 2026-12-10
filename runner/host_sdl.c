@@ -240,7 +240,17 @@ bool host_capture_presented(const char *path,char *error,size_t size){
         free(source);
     }else
 #endif
-    ok=g_ren&&SDL_RenderReadPixels(g_ren,NULL,SDL_PIXELFORMAT_RGBA32,rgba,w*4)==0;
+    {
+        /* SDL may discard the back buffer on Present. Re-draw the retained
+           texture with the ordinary crop/layout, read before swap, and leave
+           that same scene visible. This never advances the guest. */
+        if(g_ren&&g_presentation){
+            SDL_RenderClear(g_ren);
+            rp_sdl2_copy(g_presentation,rp_sdl2_texture(g_presentation),&g_src,NULL,g_src.w,g_src.h,0);
+            ok=SDL_RenderReadPixels(g_ren,NULL,SDL_PIXELFORMAT_RGBA32,rgba,w*4)==0;
+            SDL_RenderPresent(g_ren);
+        }
+    }
     if(ok)ok=recomp_review_write_png_rgba(path,(unsigned)w,(unsigned)h,rgba,(size_t)w*4,error,size);
     else snprintf(error,size,"Presented readback failed: %s",SDL_GetError());
     free(rgba);return ok;
