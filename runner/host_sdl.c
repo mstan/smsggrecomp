@@ -25,6 +25,9 @@
 #endif
 
 #include "png_write.h"
+#if SMSGG_STANDARD_REVIEW
+#include "recomp_diagnostics/review_server.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +208,44 @@ static void host_capture_frame(const uint32_t *fb, int fb_w){
     if (pix && png_write_argb(path, pix, ow, oh, ow) == 0) g_cap_written++;
     free(pix); free(own);
 }
+
+#if SMSGG_STANDARD_REVIEW
+bool host_capture_presented(const char *path,char *error,size_t size){
+    int w=0,h=0;
+#ifdef SMS_GPU
+    if(g_gpu)SDL_GL_GetDrawableSize(g_win,&w,&h);else
+#endif
+    if(g_ren)SDL_GetRendererOutputSize(g_ren,&w,&h);
+    if(w<=0||h<=0||w>16384||h>16384||(size_t)w*h>16*1024*1024){
+        snprintf(error,size,"Presented picture is unavailable or too large");return false;
+    }
+    unsigned char *rgba=malloc((size_t)w*h*4);
+    if(!rgba){snprintf(error,size,"Capture allocation failed");return false;}
+    bool ok=false;
+#ifdef SMS_GPU
+    if(g_gpu){
+        /* Read the current GPU picture and use the same aspect-fit composition
+           as presentation. The shader stores its top row at FBO row zero. */
+        size_t capacity=(size_t)g_src.w*g_src.h*256;
+        uint32_t *source=malloc(capacity*4);int sw=0,sh=0;
+        if(source&&host_gl_readback(source,capacity,&sw,&sh)){
+            uint32_t *canvas=(uint32_t *)rgba;
+            rp_capture_argb(source,sw,sh,sw,canvas,w,h);
+            for(size_t i=0;i<(size_t)w*h;i++){
+                uint32_t pixel=canvas[i];rgba[4*i]=(unsigned char)(pixel>>16);
+                rgba[4*i+1]=(unsigned char)(pixel>>8);rgba[4*i+2]=(unsigned char)pixel;rgba[4*i+3]=255;
+            }
+            ok=true;
+        }
+        free(source);
+    }else
+#endif
+    ok=g_ren&&SDL_RenderReadPixels(g_ren,NULL,SDL_PIXELFORMAT_RGBA32,rgba,w*4)==0;
+    if(ok)ok=recomp_review_write_png_rgba(path,(unsigned)w,(unsigned)h,rgba,(size_t)w*4,error,size);
+    else snprintf(error,size,"Presented readback failed: %s",SDL_GetError());
+    free(rgba);return ok;
+}
+#endif
 
 uint8_t host_get_pad1(void){ return g_pad; }
 

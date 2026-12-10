@@ -20,4 +20,8 @@ bool sms_services_close(void);
 void sms_services_pad(uint8_t);
 bool sms_services_input_override(void);
 bool sms_services_fast_prepare(void);
+/* Called after normal launcher Play, before the original ROM/route is loaded. */
+bool sms_standard_review_launch(const char **route,uint64_t *pause_frame);
+bool sms_scripted_input_active(void);
+void sms_release_scripted_input(void);
 #endif
