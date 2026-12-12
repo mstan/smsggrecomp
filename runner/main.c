@@ -323,6 +323,39 @@ static void crash_report_install(void){
 }
 #endif
 
+/* A game exe on its own: started without a ROM, it plays "<exe name>.sms" (or .gg) lying beside it. The
+ * folder becomes the working directory, so saves, maps and .ini files live there too. NULL = none. */
+static const char *sibling_rom(void){
+#ifdef _WIN32
+    static char rom[MAX_PATH + 8];
+    char stem[MAX_PATH], dir[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, stem, sizeof stem);
+    if (!n || n >= sizeof stem) return NULL;
+    char *slash = strrchr(stem, '\\'), *dot = strrchr(stem, '.');
+    if (!slash) return NULL;
+    if (dot > slash) *dot = 0;
+    static const char *const ext[2] = { ".sms", ".gg" };
+    for (int i = 0; i < 2; i++){
+        snprintf(rom, sizeof rom, "%s%s", stem, ext[i]);
+        DWORD a = GetFileAttributesA(rom);
+        if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        snprintf(dir, sizeof dir, "%.*s", (int)(slash - stem + 1), stem);
+        SetCurrentDirectoryA(dir);
+        HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+        if (!err || err == INVALID_HANDLE_VALUE){     /* no console (a windowed exe): "<exe name>.log" */
+            char log[MAX_PATH + 8];
+            snprintf(log, sizeof log, "%s.log", stem);
+            FILE *f = fopen(log, "w");                   /* start empty; both streams then append */
+            if (f) fclose(f);
+            if (freopen(log, "a", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
+            if (!freopen(log, "a", stdout)) {}
+        }
+        return rom;
+    }
+#endif
+    return NULL;
+}
+
 int main(int argc, char **argv){
     const char *rom = NULL;
     uint64_t frames = 600;
@@ -417,6 +450,7 @@ int main(int argc, char **argv){
         if (!g_ts.limit) g_ts.limit=3600;
         want_window=false; frames_set=true; frames=(g_ts.fixed ? g_ts.fixed : g_ts.limit)+2;
     }
+    if (!rom && (rom = sibling_rom()) != NULL && !frames_set) want_window = true;
     if (!rom){
         fprintf(stderr,"usage: %s <rom.sms|rom.gg> [--frames N] [--gg|--sms] "
                        "[--window [scale]] [--audio-wav out.wav] [--mute] "
