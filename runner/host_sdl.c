@@ -30,6 +30,7 @@ static SDL_Rect      g_src;     /* crop region of the framebuffer */
 static int g_internal_scale;
 static bool g_target_ok;        /* render targets supported (hi-res layers: sharp enlarging) */
 static bool g_hidden,g_gpu;
+static int g_border;             /* SCREEN BORDER in logical pixels, around everything drawn */
 bool host_uses_gpu(void){return g_gpu;}
 static double g_work_ms[8192];
 static unsigned g_work_count;
@@ -69,6 +70,8 @@ bool host_init(int fb_w, int fb_h,
         for (int i = 0; i < SDL_NumJoysticks(); i++) pad_open(i);
     }
     if (scale < 1) scale = 1;
+    hud_border_load();
+    g_border = hud_border_px();
     g_work_count=0;g_work_start=0;
     g_src.x = crop_x; g_src.y = crop_y; g_src.w = crop_w; g_src.h = crop_h;
 
@@ -90,7 +93,8 @@ bool host_init(int fb_w, int fb_h,
 #endif
     g_win = SDL_CreateWindow(title ? title : "SMS/GG recompiled",
                              SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                             crop_w * scale, crop_h * scale, flags|SDL_WINDOW_RESIZABLE);
+                             (crop_w + 2 * g_border) * scale, (crop_h + 2 * g_border) * scale,
+                             flags|SDL_WINDOW_RESIZABLE);
     if (!g_win){ fprintf(stderr, "[host] CreateWindow: %s\n", SDL_GetError()); return false; }
 
     /* No PRESENTVSYNC: the wall-clock limiter (host_set_frame_cap) owns pacing,
@@ -101,7 +105,7 @@ bool host_init(int fb_w, int fb_h,
     if (!g_ren){ fprintf(stderr, "[host] CreateRenderer: %s\n", SDL_GetError()); return false; }
 
     /* integer-scale crisply; letterbox to preserve aspect */
-    SDL_RenderSetLogicalSize(g_ren, crop_w, crop_h);
+    SDL_RenderSetLogicalSize(g_ren, crop_w + 2 * g_border, crop_h + 2 * g_border);
 
     g_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888,
                               SDL_TEXTUREACCESS_STREAMING, fb_w, fb_h);
@@ -260,8 +264,9 @@ static void host_pace(void){
 static SDL_Texture *g_panel_tex;
 static uint32_t     g_panel_buf[HUD_PANEL_W * HUD_PANEL_H];
 static bool         g_panel_on;
-static void panel_layout(bool on){
-    int lw = on ? g_src.w * 3 + HUD_PANEL_W : g_src.w, lh = on ? g_src.h * 3 : g_src.h;
+static void panel_layout(bool on, int border){
+    int lw = (on ? g_src.w * 3 + HUD_PANEL_W : g_src.w) + 2 * border;
+    int lh = (on ? g_src.h * 3 : g_src.h) + 2 * border;
     if (on && !g_panel_tex)
         g_panel_tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, HUD_PANEL_W, HUD_PANEL_H);
     SDL_RenderSetLogicalSize(g_ren, lw, lh);
@@ -279,6 +284,7 @@ static void panel_layout(bool on){
         }
     }
     g_panel_on = on;
+    g_border = border;
 }
 /* ---- high-resolution layers (hud.h): images / rectangles drawn at the window's real resolution ----
  * Per source image a cached texture (re-uploaded only when its `gen` changes). Enlarging = "sharp
@@ -444,6 +450,7 @@ static void draw_layers(int space, bool panel){
             if (space == HUD_SPACE_GAME){
                 d.x = (l->x - g_src.x) * k; d.y = (l->y - g_src.y) * k; d.w = l->w * k; d.h = l->h * k;
             } else { d.x = (float)(g_src.w * 3) + l->x; d.y = l->y; d.w = l->w; d.h = l->h; }
+            d.x += (float)g_border; d.y += (float)g_border;
             if (l->img) layer_image(l, &d);
             else if (l->marker){
                 /* one centre in whole window pixels, sizes in whole pixels: both squares share it */
@@ -570,12 +577,14 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
     {
     if (!g_tex) return false;
     bool panel = hud_panel_active();
-    if (panel != g_panel_on) panel_layout(panel);
+    int border = hud_border_px() * (panel ? 3 : 1);     /* the panel layout draws the game at 3x */
+    if (panel != g_panel_on || border != g_border) panel_layout(panel, border);
     SDL_UpdateTexture(g_tex, NULL, fb, fb_w * (int)sizeof(uint32_t));
     SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255);       /* hi-res layers leave their colour set */
     SDL_RenderClear(g_ren);
     if (panel && g_panel_tex){
-        SDL_Rect game = { 0, 0, g_src.w * 3, g_src.h * 3 }, side = { g_src.w * 3, 0, HUD_PANEL_W, HUD_PANEL_H };
+        SDL_Rect game = { g_border, g_border, g_src.w * 3, g_src.h * 3 };
+        SDL_Rect side = { g_border + g_src.w * 3, g_border, HUD_PANEL_W, HUD_PANEL_H };
         if (side.h != game.h) side.h = game.h;
         SDL_RenderCopy(g_ren, g_tex, &g_src, &game);
         draw_layers(HUD_SPACE_GAME, true);
@@ -584,7 +593,8 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
         panel_copy(&side);
         draw_layers(HUD_SPACE_PANEL, true);
     } else {
-        SDL_RenderCopy(g_ren, g_tex, &g_src, NULL);
+        SDL_Rect game = { g_border, g_border, g_src.w, g_src.h };
+        SDL_RenderCopy(g_ren, g_tex, &g_src, &game);
         draw_layers(HUD_SPACE_GAME, false);
     }
     hud_layers_clear();

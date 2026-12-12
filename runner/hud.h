@@ -55,6 +55,12 @@ int  hud_page_index(const char *name);                /* page number for hud_set
  * last one (e.g. Phantasy Star opens on MAP). */
 void hud_set_open_page(int (*f)(void));
 
+/* SCREEN BORDER: a black frame around the whole window picture, so text on the game's last line does
+ * not sit on the screen's edge. The engine's own setting (display.ini beside the game), added to every
+ * game's DISPLAY page (a game without one gets the page). */
+void hud_border_load(void);                          /* host: before the window is made */
+int  hud_border_px(void);                            /* frame width in game pixels, 0 = off */
+
 /* Fast-forward (hold TAB or the pad's right trigger): the speed multiplier while it is
  * held (default 4; e.g. 0.5 = slow motion; the left trigger is always x0.5). A game may offer it as an option. */
 void   hud_set_turbo_speed(double mult);

@@ -4,6 +4,7 @@
  */
 #include "hud.h"
 #include "art.h"
+#include "safe_file.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -379,10 +380,55 @@ static void controls_draw(uint32_t *fb, int w, int h, int x0, int y0, int x1, in
     }
     #undef ROW
 }
+/* ---- SCREEN BORDER (the engine's own setting) ---- */
+static const char *const k_border_names[] = { "OFF", "SMALL", "MEDIUM", "LARGE" };
+static const int k_border_px[] = { 0, 2, 4, 8 };
+#define N_BORDER 4
+static int s_border_i = 1, s_border_saved = -1;
+static const HudOption k_border_opt =
+    { "SCREEN BORDER", k_border_names, N_BORDER, &s_border_i, NULL, "A black frame around the picture." };
+static int border_of(int px){
+    int best = 0;
+    for (int i = 1; i < N_BORDER; i++) if (abs(k_border_px[i] - px) < abs(k_border_px[best] - px)) best = i;
+    return best;
+}
+void hud_border_load(void){
+    FILE *f = fopen("display.ini", "r");
+    if (f){
+        char line[160]; int v;
+        while (fgets(line, sizeof line, f))
+            if (sscanf(line, " screen_border = %d", &v) == 1) s_border_i = border_of(v);
+        fclose(f);
+    }
+    const char *e = getenv("SMS_BORDER");                 /* test: frame width in game pixels */
+    if (e) s_border_i = border_of(atoi(e));
+    s_border_saved = s_border_i;
+}
+static void border_save(void){
+    if (s_border_i == s_border_saved || getenv("SMS_NO_SAVE")) return;
+    FILE *f = safe_fopen_w("display.ini", "w"); if (!f) return;
+    fprintf(f, "; Window options, all games (also in game: F1 / gamepad L1, DISPLAY).\n");
+    fprintf(f, "screen_border = %d     ; black frame around the picture, in game pixels (0 = off, 2, 4 or 8)\n",
+            k_border_px[s_border_i]);
+    safe_fclose(f, "display.ini");
+    s_border_saved = s_border_i;
+}
+int hud_border_px(void){ return k_border_px[s_border_i]; }
+static void add_border_option(void){
+    static HudOption rows[24];
+    int i = hud_page_index("DISPLAY");
+    if (i < 0){ hud_add_option_page("DISPLAY", &k_border_opt, 1); return; }
+    int n = s_pages[i].nopts;
+    if (n > 23) return;
+    memcpy(rows, s_pages[i].opts, sizeof(HudOption) * (size_t)n);
+    rows[n] = k_border_opt;
+    s_pages[i].opts = rows; s_pages[i].nopts = n + 1;
+}
 /* the pages the engine adds after the game's own, at the first opening */
 static void finish_pages(void){
     if (s_ready) return;
     s_ready = true;
+    add_border_option();
     hud_add_page("CONTROLS", controls_draw, NULL);
     int i = hud_page_index("CONTROLS"); if (i >= 0) s_pages[i].in_box = true;
 }
@@ -394,6 +440,7 @@ static void open_menu(void){
 }
 static void close_menu(void){
     s_open = false; s_inside = false;
+    border_save();
     if (s_on_close) s_on_close();
 }
 
