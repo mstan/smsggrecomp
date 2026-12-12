@@ -13,7 +13,7 @@
  * While playing: pad R1 (F2) side panel, R2 (Tab) fast forward, L2 x0.5, Start = the console's Pause
  * button (Game Gear: Start).
  *
- * With nothing registered the menu still has TEXT SIZE and CONTROLS, so every game gets it.
+ * With nothing registered the menu still has CONTROLS, so every game gets it.
  */
 #ifndef SMSGG_HUD_H
 #define SMSGG_HUD_H
@@ -29,20 +29,13 @@ typedef struct {
     const char         *help;       /* one or two sentences shown under the list (may be NULL) */
 } HudOption;
 
-/* TEXT SIZE of the menu (0 = fine, 1 = large): a game puts HUD_TEXT_SIZE_OPTION on its DISPLAY page
- * and keeps the value in its settings file; without a DISPLAY page the engine adds one. */
-extern int g_hud_text_large;
-extern const char *const hud_text_sizes[2];
-#define HUD_TEXT_SIZE_OPTION { "TEXT SIZE", hud_text_sizes, 2, &g_hud_text_large, NULL, \
-                               "Size of the text in this menu." }
-
 /* Registration (call once, e.g. from on_post_reset). The arrays must stay valid. */
 void hud_set_title(const char *title);                     /* shown on RESUME (up to " - ") */
 void hud_set_options(const HudOption *opts, int n);        /* the GAMEPLAY page */
 /* Called when the menu closes (e.g. to save the settings file). */
 void hud_set_on_close(void (*on_close)(void));
 
-/* Pages, listed in the order added (up to 12 with the engine's own DISPLAY / CONTROLS).
+/* Pages, listed in the order added (up to 12 with the engine's own CONTROLS).
  * Option page: a list of options, with its own selection (not listed while it has none).
  * Drawn page: `draw` paints the page body into the box (x0,y0)-(x1,y1) of the w x h canvas; while
  * the player is inside, `key` (may be NULL = view only) receives UP / DOWN / LEFT / RIGHT / SELECT /

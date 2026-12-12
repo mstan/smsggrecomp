@@ -277,10 +277,6 @@ static int         s_row;                          /* menu entry */
 static int       (*s_open_page)(void);
 static const HudShortcut *s_short; static int s_nshort;
 
-int g_hud_text_large;                              /* TEXT SIZE: 0 fine, 1 large */
-const char *const hud_text_sizes[2] = { "FINE", "LARGE" };
-static const HudOption k_display_auto[] = { HUD_TEXT_SIZE_OPTION };
-
 void hud_set_title(const char *t){ s_title = t ? t : "SETTINGS"; }
 void hud_set_options(const HudOption *o, int n){
     for (int i = 0; i < s_npages; i++) if (!strcmp(s_pages[i].name, "GAMEPLAY")){
@@ -366,7 +362,7 @@ static void controls_draw(uint32_t *fb, int w, int h, int x0, int y0, int x1, in
         { "L2 / R2", "ZOOM OUT / IN", "- / =" },
         { "X / Y",   "PREVIOUS / NEXT", "Q / E" },
     };
-    /* narrow box (TEXT SIZE large): pad buttons only, so the rows without one are left out */
+    /* narrow box (drawn into a small frame): pad buttons only, so the rows without one are left out */
     int px = keys ? x0 + 4 : x0, ax = x0 + (keys ? 52 : 48), kx = x0 + 164, y = y0;
     int step = (y1 - y0) / 18; if (step > 11) step = 11; if (step < 9) step = 9;
     #define ROW(p, a, k, c) do { if (y + 7 <= y1){ hud_text(fb, w, h, px, y, p, CYAN); hud_text(fb, w, h, ax, y, a, c); \
@@ -387,7 +383,6 @@ static void controls_draw(uint32_t *fb, int w, int h, int x0, int y0, int x1, in
 static void finish_pages(void){
     if (s_ready) return;
     s_ready = true;
-    if (hud_page_index("DISPLAY") < 0) hud_add_option_page("DISPLAY", k_display_auto, 1);
     hud_add_page("CONTROLS", controls_draw, NULL);
     int i = hud_page_index("CONTROLS"); if (i >= 0) s_pages[i].in_box = true;
 }
@@ -489,7 +484,7 @@ void hud_draw_quit_prompt(uint32_t *fb, int w, int h){
 #define C_DIM   0xFF3C5878u
 #define C_BOX   0xFF101830u
 static void box(uint32_t *fb, int w, int h, int x0, int y0, int x1, int y1, uint32_t edge){
-    fill(fb, w, h, x0, y0, x1, y1, C_BOX, true);
+    fill(fb, w, h, x0, y0, x1, y1, C_BOX, false);       /* solid: bright game text must not show through */
     fill(fb, w, h, x0, y0, x1, y0 + 1, edge, false); fill(fb, w, h, x0, y1 - 1, x1, y1, edge, false);
     fill(fb, w, h, x0, y0, x0 + 1, y1, edge, false); fill(fb, w, h, x1 - 1, y0, x1, y1, edge, false);
 }
@@ -560,7 +555,7 @@ static void draw_menu(uint32_t *fb, int w, int h){
     if (s_row < 0 || s_row >= n) s_row = 0;
     int id = rows[s_row];
     HudPage *pg = id >= 0 ? &s_pages[id] : NULL;
-    bool big = w < 320;                                  /* TEXT SIZE large: the frame's own pixels */
+    bool big = w < 320;                                  /* drawn into the frame itself (no hi-res layers) */
     int longest = 9;                                     /* "QUIT GAME" */
     for (int i = 0; i < s_npages; i++){ int l = (int)strlen(s_pages[i].name); if (l > longest) longest = l; }
     int mw = longest * 6 + (big ? 16 : 26), bx = 8 + mw + 4, bw = w - 8 - bx, bottom = h - 18;
@@ -609,20 +604,20 @@ static void draw_menu(uint32_t *fb, int w, int h){
     const char *hint = !s_inside ? (big ? "A OPEN   B CLOSE" : "UP/DOWN SELECT   A OPEN   B OR L1 CLOSE")
                      : pg && pg->draw ? "B BACK   L1 CLOSE"
                      : big ? "LEFT/RIGHT CHANGE   B BACK" : "UP/DOWN SELECT   LEFT/RIGHT CHANGE   B BACK";
-    fill(fb, w, h, 8, h - 16, w - 8, h - 5, C_BOX, true);
+    fill(fb, w, h, 8, h - 16, w - 8, h - 5, C_BOX, false);
     footer(fb, w, h, 12, h - 14, hint);
 }
 
-/* the menu canvas: finer than the game picture (TEXT SIZE fine = 1.5 x) */
+/* the menu canvas: finer than the game picture (1.5 x) */
 #define CANVAS_MAX (384 * 288)
 static uint32_t s_canvas[CANVAS_MAX];
 void hud_draw(uint32_t *fb, int w, int h){
     if (!s_open) return;
     if (!s_hires){ draw_menu(fb, w, h); return; }        /* headless / GPU path: straight into the frame */
     int vw = s_view_w ? s_view_w : w, vh = s_view_h ? s_view_h : h;
-    int cw = g_hud_text_large ? vw : vw * 3 / 2, ch = g_hud_text_large ? vh : vh * 3 / 2;
+    int cw = vw * 3 / 2, ch = vh * 3 / 2;
     if (cw * ch > CANVAS_MAX){ cw = vw; ch = vh; }
-    for (int i = 0; i < cw * ch; i++) s_canvas[i] = 0x60000000u;          /* the game dimmed behind */
+    for (int i = 0; i < cw * ch; i++) s_canvas[i] = 0xC0000000u;          /* the game dimmed behind (margins only) */
     static uint32_t gen = 1000;
     hud_image_alpha(HUD_SPACE_GAME, (float)s_view_x, (float)s_view_y, (float)vw, (float)vh, s_canvas, cw, ch, ++gen);
     s_xf = true; s_vx = (float)s_view_x; s_vy = (float)s_view_y; s_ks = (float)vw / (float)cw;
