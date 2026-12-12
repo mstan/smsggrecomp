@@ -134,7 +134,7 @@ static int sdl_frame_cb(const uint32_t *fb, int w, int h){
         fb = ovl;
     }
     bool keep = host_present(fb, w, h);
-    /* Settings HUD (hud.c, F1 / pad Back) or the quit prompt (Esc): the emulation pauses here; the
+    /* Overlay menu (hud.c, F1 / pad L1) or the quit prompt (Esc): the emulation pauses here; the
      * last frame is shown with the overlay until it is closed. Audio just runs dry (silence) meanwhile. */
     if (keep && fb && (hud_is_open() || host_quit_asking())){
         static uint32_t over[256 * 240];

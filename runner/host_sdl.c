@@ -108,7 +108,8 @@ bool host_init(int fb_w, int fb_h,
     if (!g_tex){ fprintf(stderr, "[host] CreateTexture: %s\n", SDL_GetError()); return false; }
     g_target_ok = SDL_RenderTargetSupported(g_ren);
     hud_set_hires(true);
-    hud_set_start_free(!glue_is_gg());                 /* SMS: pad Start = HUD in games with a side panel, else Pause */
+    hud_set_start_is_start(glue_is_gg());
+    hud_set_view(crop_x, crop_y, crop_w, crop_h);
     return true;
 }
 
@@ -130,15 +131,16 @@ static uint8_t key_to_pad(SDL_Keycode k){
 }
 
 /* Game controllers (SDL GameController API: Xbox/PlayStation/Switch-style pads, any SDL mapping).
- * D-pad or left stick = D-pad; A/X (south/west) = button 1, B/Y (east/north) = button 2;
- * Start = Start (GG) / the HUD (SMS, hud_start_opens); Back (SMS) = side panel, or the console's Pause in games
- * without a panel; right trigger held = fast-forward at hud_turbo_speed() (like TAB), left trigger
- * held = slow motion x0.5. Shoulder buttons: HUD tabs while the HUD is open, else the game's extra
- * buttons (hud_extra_buttons: LB = HUD_EXTRA_1, RB = HUD_EXTRA_2; keyboard C / V). All pads drive P1. */
+ * D-pad or left stick = D-pad; A (south) = button 1, B (east) = button 2; L1 = overlay menu, R1 =
+ * side panel; Start = the console's Pause button (SMS) / Start (GG); Back = the menu's map; right
+ * trigger held = fast-forward at hud_turbo_speed() (like TAB), left trigger held = slow motion x0.5.
+ * X / Y (west / north) = the game's extra buttons (hud_extra_buttons, keyboard C / V); in a game
+ * without any they double as buttons 1 / 2. In the menu: A confirm, B back, X / Y previous / next,
+ * L2 / R2 zoom, L1 / Start / Back close. All pads drive P1. */
 static uint8_t g_pad_btn, g_pad_axis;   /* masks from controller buttons / left stick */
 static uint8_t g_extra_pad, g_extra_key;
 static uint8_t pad_extra(Uint8 b){
-    return b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER ? HUD_EXTRA_1 : b == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER ? HUD_EXTRA_2 : 0;
+    return b == SDL_CONTROLLER_BUTTON_X ? HUD_EXTRA_1 : b == SDL_CONTROLLER_BUTTON_Y ? HUD_EXTRA_2 : 0;
 }
 static uint8_t key_extra(SDL_Keycode k){ return k == SDLK_c ? HUD_EXTRA_1 : k == SDLK_v ? HUD_EXTRA_2 : 0; }
 static bool    g_pad_turbo, g_pad_slow;
@@ -154,10 +156,11 @@ static uint8_t pad_button(Uint8 b){
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  return SMS_PAD_DOWN;
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  return SMS_PAD_LEFT;
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return SMS_PAD_RIGHT;
-        case SDL_CONTROLLER_BUTTON_A: case SDL_CONTROLLER_BUTTON_X: return SMS_PAD_B1;
-        case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_Y: return SMS_PAD_B2;
-        case SDL_CONTROLLER_BUTTON_START:      return hud_start_opens() ? 0 : SMS_PAD_START;
-        case SDL_CONTROLLER_BUTTON_BACK:       return hud_back_pauses() ? SMS_PAD_PAUSE : 0;
+        case SDL_CONTROLLER_BUTTON_A:          return SMS_PAD_B1;
+        case SDL_CONTROLLER_BUTTON_B:          return SMS_PAD_B2;
+        case SDL_CONTROLLER_BUTTON_X:          return hud_has_shortcuts() ? 0 : SMS_PAD_B1;
+        case SDL_CONTROLLER_BUTTON_Y:          return hud_has_shortcuts() ? 0 : SMS_PAD_B2;
+        case SDL_CONTROLLER_BUTTON_START:      return glue_is_gg() ? SMS_PAD_START : SMS_PAD_PAUSE;
         default: return 0;
     }
 }
@@ -206,7 +209,9 @@ static void nav_stick(int axis, int v){
     if (v < -16000) nav_set(neg, NAV_STICK, true); else if (v > -10000) nav_set(neg, NAV_STICK, false);
     if (v >  16000) nav_set(pos, NAV_STICK, true); else if (v <  10000) nav_set(pos, NAV_STICK, false);
 }
-static void hud_toggle(void){ hud_key(HUD_KEY_TOGGLE); g_pad = 0; g_pad_btn = 0; g_pad_axis = 0; nav_clear(); }
+static void hud_toggle(int key){ hud_key(key); g_pad = 0; g_pad_btn = 0; g_pad_axis = 0; nav_clear(); }
+/* a key for the open menu; when it closed the menu, no direction keeps repeating */
+static void menu_key(int key){ hud_key(key); if (!hud_is_open()) nav_clear(); }
 
 /* ---- wall-clock frame limiter ----
  * Deadline-advance model: the deadline moves forward by exactly one frame period
@@ -228,7 +233,10 @@ void host_set_frame_cap(double fps){
 static double g_speed = 1.0;
 static bool   g_turbo;
 void host_set_speed(double mult){ g_speed = (mult > 0.05) ? mult : 1.0; g_deadline = 0; }
-static double cur_speed(void){ return (g_turbo || g_pad_turbo) ? hud_turbo_speed() : g_pad_slow ? 0.5 : g_speed; }
+static double cur_speed(void){     /* in the menu the triggers zoom: the loop keeps its own pace */
+    if (hud_is_open()) return 1.0;
+    return (g_turbo || g_pad_turbo) ? hud_turbo_speed() : g_pad_slow ? 0.5 : g_speed;
+}
 bool host_fast_forward(void){ double sp = cur_speed(); return sp > 1.001 || sp < 0.999; }
 static void host_pace(void){
     if (g_period_counts <= 0.0) return;
@@ -286,7 +294,7 @@ typedef struct {
     uint32_t *dbuf; size_t dcap;
     unsigned used;
 } LayerTex;
-#define N_LAYER_TEX 12                 /* portraits (4) + maps + logo: all fit, no re-upload per frame */
+#define N_LAYER_TEX 16                 /* menu, portraits (4) + maps + logo: all fit, no re-upload per frame */
 static LayerTex g_lt[N_LAYER_TEX];
 static unsigned g_lt_clock;
 
@@ -492,11 +500,21 @@ static void test_keys(void){
     paused_presents = 0;
     char name[32]; size_t n = strcspn(c + 1, ","); if (n >= sizeof name) n = sizeof name - 1;
     memcpy(name, c + 1, n); name[n] = 0;
-    SDL_Keycode k = SDL_GetKeyFromName(name);
     SDL_Event ev; SDL_zero(ev);
-    ev.type = SDL_KEYDOWN; ev.key.state = SDL_PRESSED; ev.key.keysym.sym = k; ev.key.keysym.scancode = SDL_GetScancodeFromKey(k);
-    SDL_PushEvent(&ev);
-    ev.type = SDL_KEYUP; ev.key.state = SDL_RELEASED; SDL_PushEvent(&ev);
+    if (!strncmp(name, "pad:", 4)){                        /* e.g. pad:leftshoulder, pad:x, pad:back */
+        ev.type = SDL_CONTROLLERBUTTONDOWN; ev.cbutton.button = (Uint8)SDL_GameControllerGetButtonFromString(name + 4);
+        SDL_PushEvent(&ev);
+        ev.type = SDL_CONTROLLERBUTTONUP; SDL_PushEvent(&ev);
+    } else if (!strncmp(name, "axis:", 5)){                /* a trigger pulled and let go: axis:lefttrigger */
+        ev.type = SDL_CONTROLLERAXISMOTION; ev.caxis.axis = (Uint8)SDL_GameControllerGetAxisFromString(name + 5);
+        ev.caxis.value = 32767; SDL_PushEvent(&ev);
+        ev.caxis.value = 0; SDL_PushEvent(&ev);
+    } else {
+        SDL_Keycode k = SDL_GetKeyFromName(name);
+        ev.type = SDL_KEYDOWN; ev.key.state = SDL_PRESSED; ev.key.keysym.sym = k; ev.key.keysym.scancode = SDL_GetScancodeFromKey(k);
+        SDL_PushEvent(&ev);
+        ev.type = SDL_KEYUP; ev.key.state = SDL_RELEASED; SDL_PushEvent(&ev);
+    }
     fprintf(stderr, "[host] test key %s at frame %llu\n", name, (unsigned long long)glue_frame_count());
     s = c + 1 + n; if (*s == ',') s++;
 }
@@ -608,11 +626,12 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
         else if (g_quit_ask && e.type == SDL_CONTROLLERBUTTONDOWN){
             Uint8 b = e.cbutton.button;
             if (b == SDL_CONTROLLER_BUTTON_A) quit = true;
-            else if (b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_START || b == SDL_CONTROLLER_BUTTON_BACK) g_quit_ask = false;
+            else if (b == SDL_CONTROLLER_BUTTON_B || b == SDL_CONTROLLER_BUTTON_START || b == SDL_CONTROLLER_BUTTON_BACK
+                     || b == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) g_quit_ask = false;
         }
-        /* ---- settings HUD (hud.c): F1 / pad Start (SMS, hud_start_opens) or Back (GG) toggles;
-           while open it owns the keys. SMS pad Back / F2 = side panel on / off (hud_toggle_panel), Back = Pause without a panel. ---- */
-        else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F1){ if (!e.key.repeat) hud_toggle(); }
+        /* ---- overlay menu (hud.c): F1 / pad L1 open and close it (while open it owns the keys), pad
+           Back = straight to the map; side panel: F2 / pad R1. ---- */
+        else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F1){ if (!e.key.repeat) hud_toggle(HUD_KEY_TOGGLE); }
         else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_F2){ if (!e.key.repeat) hud_toggle_panel(); }
         /* F11 or Alt+Enter: fullscreen (desktop resolution, letterboxed) <-> window */
         else if (e.type == SDL_KEYDOWN && !e.key.repeat && (e.key.keysym.sym == SDLK_F11
@@ -620,31 +639,38 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
             bool fs = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
             SDL_SetWindowFullscreen(g_win, fs ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
         }
-        else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK){
-            if (!hud_start_opens() || hud_is_open()) hud_toggle();          /* GG: Back = HUD; SMS: closes it */
-            else if (!hud_back_pauses()) hud_toggle_panel();
-            else g_pad_btn |= SMS_PAD_PAUSE;                               /* the console's Pause (NMI) */
+        else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) hud_toggle(HUD_KEY_TOGGLE);
+        else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) hud_toggle_panel();
+        else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) hud_toggle(HUD_KEY_MAP);
+        /* triggers, menu or not (so one let go inside the menu does not stick); in the menu they zoom */
+        else if (e.type == SDL_CONTROLLERAXISMOTION && (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT
+                 || e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT)){
+            bool right = e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT, *held = right ? &g_pad_turbo : &g_pad_slow;
+            bool now = e.caxis.value > 16000;
+            if (now && !*held && hud_is_open()) menu_key(right ? HUD_KEY_ZOOM_IN : HUD_KEY_ZOOM_OUT);
+            *held = now;
         }
-        else if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.button == SDL_CONTROLLER_BUTTON_START && hud_start_opens()) hud_toggle();
         else if (hud_is_open() && e.type == SDL_KEYDOWN){
             if (e.key.repeat) continue;                 /* own repeat timer (nav_tick) */
             switch (e.key.keysym.sym){
-                case SDLK_ESCAPE: case SDLK_x: case SDLK_BACKSPACE: hud_key(HUD_KEY_CLOSE); nav_clear(); break;   /* X = button 2 = back */
-                case SDLK_RETURN: case SDLK_SPACE: case SDLK_z:          /* confirm (Z = the game's button 1, as on the SMS) */
-                    hud_key(HUD_KEY_SELECT); if (!hud_is_open()) nav_clear(); break;
-                case SDLK_q: case SDLK_PAGEUP:   hud_key(HUD_KEY_PAGE_PREV); break;   /* HUD pages (tabs) */
-                case SDLK_e: case SDLK_PAGEDOWN: hud_key(HUD_KEY_PAGE_NEXT); break;
+                case SDLK_ESCAPE: case SDLK_x: case SDLK_BACKSPACE: menu_key(HUD_KEY_BACK); break;   /* X = button 2 = back */
+                case SDLK_RETURN: case SDLK_SPACE: case SDLK_z:     /* confirm (Z = the game's button 1, as on the SMS) */
+                    menu_key(HUD_KEY_SELECT); break;
+                case SDLK_q: case SDLK_c: menu_key(HUD_KEY_PREV); break;
+                case SDLK_e: case SDLK_v: menu_key(HUD_KEY_NEXT); break;
+                case SDLK_MINUS: case SDLK_KP_MINUS: menu_key(HUD_KEY_ZOOM_OUT); break;
+                case SDLK_EQUALS: case SDLK_PLUS: case SDLK_KP_PLUS: menu_key(HUD_KEY_ZOOM_IN); break;
                 default: nav_set(key_nav_dir(e.key.keysym.sym), NAV_KEY, true); break;
             }
         }
         else if (hud_is_open() && e.type == SDL_KEYUP) nav_set(key_nav_dir(e.key.keysym.sym), NAV_KEY, false);
         else if (hud_is_open() && e.type == SDL_CONTROLLERBUTTONDOWN){
             switch (e.cbutton.button){
-                case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_START: hud_key(HUD_KEY_CLOSE); nav_clear(); break;  /* B = button 2 = back */
-                case SDL_CONTROLLER_BUTTON_A:                    /* confirm (A = the game's button 1, as on the SMS) */
-                    hud_key(HUD_KEY_SELECT); if (!hud_is_open()) nav_clear(); break;
-                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  hud_key(HUD_KEY_PAGE_PREV); break;
-                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: hud_key(HUD_KEY_PAGE_NEXT); break;
+                case SDL_CONTROLLER_BUTTON_B: menu_key(HUD_KEY_BACK); break;          /* B = button 2 = back */
+                case SDL_CONTROLLER_BUTTON_START: menu_key(HUD_KEY_CLOSE); break;
+                case SDL_CONTROLLER_BUTTON_A: menu_key(HUD_KEY_SELECT); break;        /* A = button 1 = confirm */
+                case SDL_CONTROLLER_BUTTON_X: menu_key(HUD_KEY_PREV); break;
+                case SDL_CONTROLLER_BUTTON_Y: menu_key(HUD_KEY_NEXT); break;
                 default: nav_set(pad_nav_dir(e.cbutton.button), NAV_DPAD, true); break;
             }
         }
@@ -659,10 +685,6 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
                 g_pad_axis = (uint8_t)((g_pad_axis & ~(SMS_PAD_LEFT|SMS_PAD_RIGHT)) | (v < -dz ? SMS_PAD_LEFT : v > dz ? SMS_PAD_RIGHT : 0));
             else if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)
                 g_pad_axis = (uint8_t)((g_pad_axis & ~(SMS_PAD_UP|SMS_PAD_DOWN)) | (v < -dz ? SMS_PAD_UP : v > dz ? SMS_PAD_DOWN : 0));
-            else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
-                g_pad_turbo = v > 16000;
-            else if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT)
-                g_pad_slow = v > 16000;
         }
         else if (e.type == SDL_KEYDOWN){
             if (e.key.keysym.sym == SDLK_ESCAPE){ if (!e.key.repeat){ g_quit_ask = true; nav_clear(); } }   /* asks first */
@@ -674,7 +696,8 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
             g_extra_key &= (uint8_t)~key_extra(e.key.keysym.sym);
         }
     }
-    if (hud_is_open()) g_extra_pad = g_extra_key = 0;     /* the HUD owns LB/RB; nothing stays held after it */
+    if (hud_take_quit_request()) g_quit_ask = true;        /* QUIT GAME in the menu */
+    if (hud_is_open()) g_extra_pad = g_extra_key = 0;     /* the menu owns X / Y; nothing stays held after it */
     hud_set_extra_buttons((uint8_t)(g_extra_pad | g_extra_key));
     nav_tick();
 

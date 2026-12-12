@@ -1,17 +1,19 @@
 /*
- * hud.h - in-game settings overlay (HUD) for recompiled games.
+ * hud.h - in-game overlay menu (HUD) for recompiled games.
  *
  * Generic: a game's hook code (e.g. Common/PhantasyStar/ps_qol.c, from its on_post_reset hook)
- * registers options; the runner draws them over the 256x192 frame with a built-in 5x7 font and
- * pauses the emulation while the HUD is open. Open/close: F1 (keyboard); gamepad: Start on SMS games
- * (the SMS Pause button is not emulated), Back/Select on Game Gear games (Start is the game's);
- * Back toggles the side panel in games that have one (as F2 does), otherwise it opens the HUD.
- * Inside: Up/Down select, Left/Right change, Esc/X/F1 (pad: B/Start) close, Enter/Space/Z (pad: A) confirm
- * (A / Z = the SMS button 1 = confirm, B / X = button 2 = back, as in the games)
- * (pages that do not use it: close); pages: Left/Right
- * on the tab row, Q/E or PgUp/PgDn (pad: LB/RB).
+ * registers options and pages; the runner draws them over the game with a built-in 5x7 font and
+ * pauses the emulation while the menu is open. Layout: a vertical list (RESUME, the pages, QUIT
+ * GAME) and the highlighted page in a box to its right; a map page takes the whole screen while
+ * the player is inside it.
  *
- * With nothing registered the HUD still opens (shows "no options"), so every game gets it.
+ * Open / close: pad L1, keyboard F1. In the menu: D-pad / arrows, pad A / Z / Enter / Space confirm,
+ * pad B / X / Esc / Backspace back, pad Start closes. Pad Select opens the map directly.
+ * In a map: pad X / Y (Q / E) previous / next map, L2 / R2 (- / =) zoom out / in.
+ * While playing: pad R1 (F2) side panel, R2 (Tab) fast forward, L2 x0.5, Start = the console's Pause
+ * button (Game Gear: Start).
+ *
+ * With nothing registered the menu still has TEXT SIZE and CONTROLS, so every game gets it.
  */
 #ifndef SMSGG_HUD_H
 #define SMSGG_HUD_H
@@ -24,61 +26,78 @@ typedef struct {
     int                 nchoices;
     int                *value;      /* index into choices, owned by the game */
     void              (*changed)(void);   /* called after *value changed (may be NULL) */
+    const char         *help;       /* one or two sentences shown under the list (may be NULL) */
 } HudOption;
 
-/* Registration (call once, e.g. from on_post_reset). The array must stay valid. */
-void hud_set_title(const char *title);
-void hud_set_options(const HudOption *opts, int n);
-/* Optional extra text under the options (e.g. live stats), filled on each draw: up to `max`
- * lines of up to 40 chars into lines[i]; return the number of lines. */
-void hud_set_info(int (*info)(char lines[][41], int max));
-/* Called when the HUD closes (e.g. to save the settings file). */
+/* TEXT SIZE of the menu (0 = fine, 1 = large): a game puts HUD_TEXT_SIZE_OPTION on its DISPLAY page
+ * and keeps the value in its settings file; without a DISPLAY page the engine adds one. */
+extern int g_hud_text_large;
+extern const char *const hud_text_sizes[2];
+#define HUD_TEXT_SIZE_OPTION { "TEXT SIZE", hud_text_sizes, 2, &g_hud_text_large, NULL, \
+                               "Size of the text in this menu." }
+
+/* Registration (call once, e.g. from on_post_reset). The arrays must stay valid. */
+void hud_set_title(const char *title);                     /* shown on RESUME (up to " - ") */
+void hud_set_options(const HudOption *opts, int n);        /* the GAMEPLAY page */
+/* Called when the menu closes (e.g. to save the settings file). */
 void hud_set_on_close(void (*on_close)(void));
 
-/* Extra pages (tabs) after the built-in OPTIONS page, in the order added (up to 7).
- * Option page: a list of options like the OPTIONS page, with its own selection.
- * Drawn page (e.g. a map): `draw` paints the page body into the box (x0,y0)-(x1,y1) of the w x h
- * frame; `key` (may be NULL) receives HUD_KEY_UP / HUD_KEY_DOWN while the page is shown, and with
- * `own_lr` also HUD_KEY_LEFT / HUD_KEY_RIGHT (then only HUD_KEY_PAGE_PREV/NEXT leave the page).
- * Pages switch with Left/Right on the tab row (option pages: Up from the first option), directly
- * with Left/Right on drawn pages without own_lr, or HUD_KEY_PAGE_PREV/NEXT (LB/RB, Q/E). */
+/* Pages, listed in the order added (up to 12 with the engine's own DISPLAY / CONTROLS).
+ * Option page: a list of options, with its own selection (not listed while it has none).
+ * Drawn page: `draw` paints the page body into the box (x0,y0)-(x1,y1) of the w x h canvas; while
+ * the player is inside, `key` (may be NULL = view only) receives UP / DOWN / LEFT / RIGHT / SELECT /
+ * PREV / NEXT / ZOOM_OUT / ZOOM_IN. BACK leaves the page unless its back function returns 1.
+ * Map page: a drawn page that takes the whole screen and that pad Select opens. */
 typedef void (*HudPageDraw)(uint32_t *fb, int w, int h, int x0, int y0, int x1, int y1);
 void hud_add_page(const char *name, HudPageDraw draw, void (*key)(int key));
-void hud_add_page_ex(const char *name, HudPageDraw draw, void (*key)(int key), bool own_lr);
+void hud_add_map_page(const char *name, HudPageDraw draw, void (*key)(int key), int (*back)(void));
+void hud_set_page_back(const char *name, int (*back)(void));
 void hud_add_option_page(const char *name, const HudOption *opts, int n);
-int  hud_current_page(void);                          /* page shown (tab index), -1 = HUD closed */
-/* Tab order by page name (the built-in page is "OPTIONS"); pages not named keep their order after
- * the named ones. Page indices (hud_current_page, hud_page_index, open page) follow the new order.
- * The tab row scrolls (selected tab centred) when the names do not fit. */
+bool hud_preview(void);   /* inside draw: only shown beside the list (leave out the key hints) */
+/* Order of the list by page name ("GAMEPLAY" = hud_set_options); pages not named keep their order
+ * after the named ones. */
 void hud_set_page_order(const char *const *names, int n);
-int  hud_page_index(const char *name);                /* tab index of a page, -1 = none */
-/* Called each time the HUD opens: return the page to show (tab index, see hud_page_index), or -1
- * to keep the last one (e.g. Phantasy Star opens on the map page inside a dungeon). */
+int  hud_page_index(const char *name);                /* page number for hud_set_open_page, -1 = none */
+/* Called each time the menu opens: return the page to highlight (hud_page_index), or -1 to keep the
+ * last one (e.g. Phantasy Star opens on MAP). */
 void hud_set_open_page(int (*f)(void));
+
 /* Fast-forward (hold TAB or the pad's right trigger): the speed multiplier while it is
- * held (default 4; e.g. 0.5 = slow motion; the left trigger is always x0.5). A game may offer it as a HUD option. */
+ * held (default 4; e.g. 0.5 = slow motion; the left trigger is always x0.5). A game may offer it as an option. */
 void   hud_set_turbo_speed(double mult);
 /* Extra buttons for game features beyond the SMS pad (held state, read by the game each frame;
- * not delivered while the HUD is open): HUD_EXTRA_1 = pad LB / key C, HUD_EXTRA_2 = pad RB / key V. */
+ * not delivered while the menu is open): HUD_EXTRA_1 = pad X / key C, HUD_EXTRA_2 = pad Y / key V.
+ * A game that uses them lists them with hud_set_shortcuts (CONTROLS page); pad X / Y then stop
+ * doubling as buttons 1 / 2. */
 enum { HUD_EXTRA_1 = 1, HUD_EXTRA_2 = 2 };
 uint8_t hud_extra_buttons(void);
 void    hud_set_extra_buttons(uint8_t mask);          /* host */
+typedef struct { const char *pad, *what, *key; } HudShortcut;   /* pad <= 7, what <= 18, key <= 10 chars */
+void hud_set_shortcuts(const HudShortcut *rows, int n);
+bool hud_has_shortcuts(void);
 double hud_turbo_speed(void);
-/* Overlay over the game picture while the HUD is closed (e.g. a status line "AUTO ATTACK: ON"):
+/* Overlay over the game picture while the menu is closed (e.g. a status line "AUTO ATTACK: ON"):
  * the host copies each presented frame and calls `draw` on the copy (it may draw nothing). */
 void hud_set_overlay(void (*draw)(uint32_t *fb, int w, int h));
 bool hud_has_overlay(void);
 void hud_draw_overlay(uint32_t *fb, int w, int h);    /* host */
-/* Rectangle helper for pages (blend: 25% of the frame shows through). */
+/* Rectangle helper for pages (blend: 25% of what is below shows through). */
 void hud_fill(uint32_t *fb, int w, int h, int x0, int y0, int x1, int y1, uint32_t argb, bool blend);
 
 /* Host side. */
-enum { HUD_KEY_UP, HUD_KEY_DOWN, HUD_KEY_LEFT, HUD_KEY_RIGHT, HUD_KEY_CLOSE, HUD_KEY_TOGGLE,
-       HUD_KEY_PAGE_PREV, HUD_KEY_PAGE_NEXT,
-       HUD_KEY_SELECT };   /* confirm: goes to a drawn page with own_lr, elsewhere it closes the HUD */
+enum { HUD_KEY_UP, HUD_KEY_DOWN, HUD_KEY_LEFT, HUD_KEY_RIGHT,
+       HUD_KEY_CLOSE,      /* close the whole menu (also used by pages, e.g. after a teleport) */
+       HUD_KEY_TOGGLE,     /* open / close */
+       HUD_KEY_SELECT,     /* confirm */
+       HUD_KEY_BACK,       /* one level back, closes from the list */
+       HUD_KEY_PREV, HUD_KEY_NEXT, HUD_KEY_ZOOM_OUT, HUD_KEY_ZOOM_IN,
+       HUD_KEY_MAP };      /* open straight on the map (closes an open menu) */
 bool hud_is_open(void);
-void hud_key(int key);                               /* navigation / open-close */
-void hud_draw(uint32_t *fb, int w, int h);           /* draw over an ARGB frame */
+void hud_key(int key);
+void hud_draw(uint32_t *fb, int w, int h);           /* draw over an ARGB frame (window: as a layer) */
+void hud_set_view(int x, int y, int w, int h);       /* host: the part of the frame on screen */
+bool hud_take_quit_request(void);                    /* host: QUIT GAME was chosen */
+void hud_set_start_is_start(bool gg);                /* host: CONTROLS names Start / Pause */
 void hud_draw_quit_prompt(uint32_t *fb, int w, int h);   /* "QUIT THE GAME?" box (Esc, host_quit_asking) */
 /* Draw `text` (5x7 font, 6 px advance) at (x,y) in `argb`; returns the end x. Usable by games
  * that want to draw their own panels. */
@@ -95,20 +114,11 @@ typedef void (*HudPanelDraw)(uint32_t *buf, int w, int h);
 void hud_set_panel(HudPanelDraw draw);
 void hud_set_panel_enabled(bool on);
 bool hud_panel_active(void);                          /* registered and enabled */
-/* Toggle the panel from a button (pad Back / F2); `cb` (may be NULL) is told the new state so the
+/* Toggle the panel from a button (pad R1 / F2); `cb` (may be NULL) is told the new state so the
  * game can keep its own setting in step. */
 void hud_toggle_panel(void);
 void hud_set_on_panel_toggle(void (*cb)(bool on));
-/* Pad mapping: Start opens the HUD when the host says Start is free (SMS: the Pause button is not
- * emulated); Back toggles the side panel when a game registered one, otherwise Back opens the HUD
- * too (Game Gear: Start is the game's, Back = HUD). */
-void hud_set_start_free(bool free);                   /* host */
-bool hud_start_opens(void);
 bool hud_has_panel(void);
-/* SMS: pad Back = the console's Pause even though the game has a side panel (the panel is then
- * toggled with F2 or the game's own option). Default: Back toggles the panel when there is one. */
-void hud_set_back_pause(bool on);
-bool hud_back_pauses(void);                           /* SMS pad Back = Pause (no panel, or set above) */
 void hud_panel_render(uint32_t *buf, int w, int h);   /* host: fill the panel image */
 
 /* High-resolution layers: images and rectangles the SDL host draws at the window's REAL pixel
