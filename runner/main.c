@@ -15,6 +15,7 @@ extern void sms_write8(uint16_t addr, uint8_t val);
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
 #include "art.h"
+#include "sms_runtime.h"   /* g_z80, the function-entry ring (crash report) */
 #endif
 #include <stdio.h>
 #include <string.h>
@@ -294,6 +295,34 @@ static bool ends_with(const char *s, const char *suf){
     return ls>=lf && ci_cmp(s+ls-lf, suf)==0;
 }
 
+#ifdef _WIN32
+/* A crash would otherwise end the process without a word (a stack overflow most of all: recompiled
+ * code that loops without returning). Writes what happened and where to stderr (the launcher's
+ * run.log), then leaves the exception to Windows as before. */
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter;
+static LONG WINAPI crash_report(EXCEPTION_POINTERS *ep){
+    static char msg[1024];                              /* static: little stack is left after an overflow */
+    DWORD code = ep->ExceptionRecord->ExceptionCode, out;
+    const char *what = code == EXCEPTION_STACK_OVERFLOW ? "stack overflow (the game's code is looping without returning)"
+                     : code == EXCEPTION_ACCESS_VIOLATION ? "memory access fault" : "unhandled exception";
+    int n = snprintf(msg, sizeof msg, "\n[runner] CRASH: %s, code 0x%08lX, frame %llu, Z80 pc=%04X sp=%04X\n"
+                     "[runner] last functions entered (oldest first):", what, (unsigned long)code,
+                     (unsigned long long)glue_frame_count(), g_dbg_pc, g_z80.sp);
+    uint32_t span = g_enter_pos < 24 ? g_enter_pos : 24;
+    for (uint32_t i = 0; i < span; i++)
+        n += snprintf(msg + n, sizeof msg - (size_t)n, " %04X",
+                      g_enter_ring[(g_enter_pos - span + i) & (SMS_ENTER_RING_SIZE - 1)]);
+    n += snprintf(msg + n, sizeof msg - (size_t)n, "\n");
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)n, &out, NULL);
+    return g_prev_filter ? g_prev_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
+static void crash_report_install(void){
+    ULONG reserve = 64 * 1024;                          /* stack kept for the report after an overflow */
+    SetThreadStackGuarantee(&reserve);
+    g_prev_filter = SetUnhandledExceptionFilter(crash_report);
+}
+#endif
+
 int main(int argc, char **argv){
     const char *rom = NULL;
     uint64_t frames = 600;
@@ -321,6 +350,9 @@ int main(int argc, char **argv){
     const char *cyc_watch_file = NULL; uint16_t cyc_watch_addr = 0;
 #endif
 
+#ifdef _WIN32
+    crash_report_install();
+#endif
     bool frames_set = false;
     for (int i=1;i<argc;i++){
         if (strcmp(argv[i],"--frames")==0 && i+1<argc){ frames = strtoull(argv[++i],NULL,0); frames_set = true; }
