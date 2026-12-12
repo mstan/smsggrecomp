@@ -139,11 +139,14 @@ static void emit_push_tag(FILE *o, uint16_t a){
 }
 static const GameConfig *G_CFG;  /* for [insn_hooks] */
 static int G_IH_USED[GC_MAX_IH];        /* [insn_hooks] entry -> times emitted */
-/* Index of the [insn_hooks] entry at `a` for a function of bank `fbank`, or -1. */
+/* Index of the [insn_hooks] entry at `a` for a function of bank `fbank`, or -1. A function without a
+ * bank of its own runs in its slot's own bank (address >> 14), so `bank = 1` keeps a hook at $4000-$7FFF
+ * out of other banks a game pages into that slot. */
 static int insn_hook_at(uint16_t a, int fbank){
     if (!G_CFG) return -1;
+    int bank = fbank>=0 ? fbank : (a<0x400 ? 0 : a>>14);
     for (int h=0; h<G_CFG->ih_n; h++)
-        if (G_CFG->ih_addr[h]==a && (G_CFG->ih_bank[h]<0 || G_CFG->ih_bank[h]==fbank)) return h;
+        if (G_CFG->ih_addr[h]==a && (G_CFG->ih_bank[h]<0 || G_CFG->ih_bank[h]==bank)) return h;
     return -1;
 }
 static const BankState  *G_BS;   /* live slot-bank state at the current insn */
