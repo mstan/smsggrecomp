@@ -11,11 +11,11 @@
  */
 #include "glue.h"
 #include "coverage_route.h"
+#include "include/sms_runtime.h"   /* g_z80, the function-entry ring (crash report) */
 extern void sms_write8(uint16_t addr, uint8_t val);
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
 #include "art.h"
-#include "sms_runtime.h"   /* g_z80, the function-entry ring (crash report) */
 #endif
 #include <stdio.h>
 #include <string.h>
