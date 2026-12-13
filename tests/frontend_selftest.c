@@ -49,6 +49,27 @@ int main(void){
     else { printf("FAIL internal label 0x0006 missing\n"); fails++; }
     trace_free(&tr);
 
+    /* `ld rr,n ; jp T` with T starting `push rr`: a trampoline call only when T leaves the word on the
+     * stack (PS sound driver $851C: push hl ... jp (hl)); not when T pops it back (PS LABEL_3A68:
+     * push bc ... pop bc ; djnz ; ret = a saved row counter, n is data). */
+    {
+        const uint8_t tramp[]={0x21,0x10,0x07, 0xC3,0x20,0x07};         /* 0700: ld hl,$0710 ; jp $0720 */
+        const uint8_t tbody[]={0xE5, 0x21,0x30,0x07, 0xE9};             /* 0720: push hl ; ld hl,$0730 ; jp (hl) */
+        const uint8_t saver[]={0x01,0x2A,0x08, 0xC3,0x20,0x08};         /* 0800: ld bc,$082A ; jp $0820 */
+        const uint8_t sbody[]={0xC5, 0x00, 0xC1, 0x10,0xFB, 0xC9};      /* 0820: push bc ; nop ; pop bc ; djnz $0820 ; ret */
+        memcpy(rom+0x0700,tramp,sizeof tramp); rom[0x0710]=0xC9; memcpy(rom+0x0720,tbody,sizeof tbody); rom[0x0730]=0xC9;
+        memcpy(rom+0x0800,saver,sizeof saver); memcpy(rom+0x0820,sbody,sizeof sbody);
+        uint16_t ents[]={0x0700,0x0720,0x0800,0x0820}; uint16_t c=0;
+        TraceResult tt; trace_function(&r,0x0700,-1,ents,4,&tt);
+        if (trace_trampoline_call(&tt,0x0703,&c) && c==0x0710) puts("ok   trampoline call push hl ... jp (hl)");
+        else { puts("FAIL trampoline call not seen"); fails++; }
+        trace_free(&tt);
+        trace_function(&r,0x0800,-1,ents,4,&tt);
+        if (!trace_trampoline_call(&tt,0x0803,&c)) puts("ok   push bc ... pop bc is not a trampoline");
+        else { printf("FAIL save/restore taken as a trampoline (cont %04X)\n",c); fails++; }
+        trace_free(&tt);
+    }
+
     /* ROM-proven dense object-state jump table, indexed through IX or IY. */
     for(int which=0;which<2;which++){
         const uint8_t dispatch[]={0xdd,0x7e,1,0x87,0x21,0x10,4,0x16,0,0x5f,0x19,0x7e,0x23,0x66,0x6f,0xe9,

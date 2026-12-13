@@ -98,6 +98,8 @@ bool trace_computed_call_push(const TraceResult *t, uint16_t jp_addr, uint16_t *
 /* Trampoline call: `ld rr,cont ; ... ; jp T` where the code at T begins with `push rr`
  * (a shared trampoline that pushes the caller-supplied continuation, e.g. Phantasy
  * Star's `ld hl,+ ; jp $851C`). Semantically a call to T whose `ret` resumes at cont.
+ * Not when T's own straight-line code pops that word again (a saved register: PS LABEL_3A68
+ * `push bc ; ... ; pop bc ; djnz ; ret`): then rr holds data and the jp is a tail jump.
  * Returns true and sets *cont_addr. Unlike trace_computed_call nothing is pushed
  * before the jp, so the post-return SP equals the SP at the jp. */
 bool trace_trampoline_call(const TraceResult *t, uint16_t jp_addr, uint16_t *cont_addr);

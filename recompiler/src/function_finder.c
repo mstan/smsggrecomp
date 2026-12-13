@@ -771,6 +771,41 @@ bool trace_tail_jump_cont(const TraceResult *t, uint16_t jp_addr, uint16_t *cont
     return false;
 }
 
+/* Does the code after T's `push rr` (at `a`, bank sb for slot-2 addresses) take that word off the stack
+ * again itself? A straight-line walk (jumps followed, conditional branches fall through, calls are
+ * balanced): a `pop` at the pushed word's depth = the push was only a save (Phantasy Star LABEL_3A68:
+ * `push bc ; ... ; pop bc ; djnz ; ret` copies B rows), so `ld bc,n ; jp T` is a tail jump, not a call
+ * returning to n. RET / JP (HL) / anything that moves SP otherwise / 64 instructions = not shown (false). */
+static bool pops_pushed_word(const SmsRom *rom, uint16_t a, int sb){
+    int depth=0;
+    for (int n=0; n<64; n++){
+        int bank = (a>>14)==2 ? sb : (a>>14);
+        if (bank<2 && (a>>14)==2) return false;          /* slot 2 reached from fixed code: bank unknown */
+        size_t off = rom_z80_to_offset(rom, a, bank);
+        if (off==SIZE_MAX || off>=rom->size) return false;
+        uint8_t buf[4]; for (int k=0;k<4;k++) buf[k]=rom_read_offset(rom, off+(size_t)k);
+        Z80Insn in; z80_decode(buf,4,a,&in);
+        if (in.illegal || in.is_halt) return false;
+        bool idx = in.prefix==Z80_PFX_DD || in.prefix==Z80_PFX_FD;
+        if (in.prefix==Z80_PFX_NONE || idx){
+            uint8_t op=in.opcode;
+            if (op==0xC1 || op==0xD1 || op==0xF1 || op==0xE1){            /* pop */
+                if (idx && op!=0xE1) return false;
+                if (depth==0) return true;
+                depth--;
+            } else if (op==0xC5 || op==0xD5 || op==0xF5 || op==0xE5){     /* push */
+                if (idx && op!=0xE5) return false;
+                depth++;
+            } else if (op==0x33 || op==0x3B || op==0xF9 || op==0xE3 || (op==0x31 && !idx))
+                return false;                                          /* inc / dec / ld sp, ex (sp) */
+        } else if (in.prefix==Z80_PFX_ED && in.opcode==0x7B) return false;   /* ld sp,(nn) */
+        if (in.cf==Z80_CF_RET || (in.cf==Z80_CF_JUMP && !in.has_target)) return false;
+        if (in.cf==Z80_CF_JUMP){ a=in.target; continue; }
+        a=(uint16_t)(a+in.length);
+    }
+    return false;
+}
+
 bool trace_trampoline_call(const TraceResult *t, uint16_t jp_addr, uint16_t *cont_addr){
     if (!t->rom) return false;
     int ji=-1; for (int i=0;i<t->insn_count;i++) if (t->insns[i].addr==jp_addr){ ji=i; break; }
@@ -795,6 +830,7 @@ bool trace_trampoline_call(const TraceResult *t, uint16_t jp_addr, uint16_t *con
             preg=(ti.prefix==Z80_PFX_DD)?4:5;
     }
     if (preg<0) return false;
+    if (pops_pushed_word(t->rom, (uint16_t)(T + ti.length), sb)) return false;   /* a save, not a return address */
     /* walk back through the contiguous block to the `ld preg,nn16` that fed it */
     for (int i=ji-1; i>=0; i--){
         const TracedInsn *cur=&t->insns[i], *nxt=&t->insns[i+1];
