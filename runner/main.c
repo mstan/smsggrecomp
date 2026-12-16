@@ -12,6 +12,14 @@
 #include "glue.h"
 #include "services.h"
 #include "coverage_route.h"
+#include "sms_state.h"
+#include "sms_slots.h"
+#include "sms_identity.h"
+#include "retcomm_rbengine/snap_ring.h"
+#include "video/sms_vdp.h"
+#if SMSGG_NETPLAY && defined(SMS_HAVE_SDL)
+#include "netplay/sms_host_lobby.h"
+#endif
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
 #endif
@@ -61,6 +69,8 @@ static int benchmark_frame(const uint32_t *fb, int w, int h){
 }
 
 #ifdef SMS_HAVE_SDL
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
 #include "host_sdl.h"
 #include "video/sms_vdp.h"
 /* Bridge the runner's per-frame callback to the SDL host. Returns nonzero to
@@ -226,6 +236,177 @@ static int ci_cmp(const char *a, const char *b){
     }
     return (unsigned char)*a - (unsigned char)*b;
 }
+/* ---- play session: local (save states, rewind) or netplay -----------------
+ * The game runs on its exec fiber; this loop owns the frame cadence. A local
+ * session handles the launcher's [KeyMap] hotkeys (QuickSave / QuickLoad to
+ * slot 1, Rewind held) and keeps the rewind ring. A netplay session feeds
+ * the published pads to each admitted tick; replays run silent inline; save
+ * states and rewind are not offered online. Without a fiber backend the
+ * whole game runs in glue_run() (direct model): no states, rewind or
+ * netplay, said once on stderr. */
+static char g_notice[160];
+static uint64_t g_notice_until;
+static void notice(const char *text){
+    if(!text||!*text)return;
+    snprintf(g_notice,sizeof g_notice,"%s",text);g_notice_until=glue_frame_count()+150;
+    fprintf(stderr,"[session] %s\n",text);
+#ifdef SMS_HAVE_SDL
+    host_set_notice(g_notice);
+#endif
+}
+static void notice_tick(void){
+#ifdef SMS_HAVE_SDL
+    if(g_notice[0]&&glue_frame_count()>=g_notice_until){g_notice[0]=0;host_set_notice(NULL);}
+#endif
+}
+#ifdef SMS_HAVE_SDL
+typedef struct { SDL_Scancode code; int shift, ctrl, alt, bound; } SmsHotkey;
+static SmsHotkey g_hk_save, g_hk_load, g_hk_rewind;
+static void hotkey_parse(SmsHotkey *k,const char *text){
+    memset(k,0,sizeof *k);
+    if(!text||!*text||!strcmp(text,"None"))return;
+    char buf[64];snprintf(buf,sizeof buf,"%s",text);
+    char *p=buf;
+    for(;;){
+        char *plus=strchr(p,'+');
+        if(!plus||plus==p)break;
+        *plus=0;
+        if(!strcmp(p,"Shift"))k->shift=1;else if(!strcmp(p,"Ctrl"))k->ctrl=1;else if(!strcmp(p,"Alt"))k->alt=1;
+        p=plus+1;
+    }
+    SDL_Keycode code=SDL_GetKeyFromName(p);
+    if(code==SDLK_UNKNOWN)return;
+    k->code=SDL_GetScancodeFromKey(code);k->bound=k->code!=SDL_SCANCODE_UNKNOWN;
+}
+/* recomp-ui writes the player's choices to smsgg-ui.ini [KeyMap]; a missing
+ * line keeps the launcher's default, "None" unbinds. */
+static void hotkeys_load(void){
+    char save[64]="F5",load[64]="Shift+F5",rew[64]="F8";
+    FILE *f=fopen("smsgg-ui.ini","r");
+    if(f){
+        char line[256];int in=0;
+        while(fgets(line,sizeof line,f)){
+            line[strcspn(line,"\r\n")]=0;
+            if(line[0]=='['){in=!strcmp(line,"[KeyMap]");continue;}
+            if(!in)continue;
+            char *eq=strchr(line,'=');if(!eq)continue;
+            *eq=0;char *k=line,*v=eq+1;
+            while(*k==' ')k++;for(char *t=k+strlen(k);t>k&&t[-1]==' ';)*--t=0;
+            while(*v==' ')v++;for(char *t=v+strlen(v);t>v&&t[-1]==' ';)*--t=0;
+            if(!strcmp(k,"QuickSave"))snprintf(save,sizeof save,"%s",v);
+            else if(!strcmp(k,"QuickLoad"))snprintf(load,sizeof load,"%s",v);
+            else if(!strcmp(k,"Rewind"))snprintf(rew,sizeof rew,"%s",v);
+        }
+        fclose(f);
+    }
+    hotkey_parse(&g_hk_save,save);hotkey_parse(&g_hk_load,load);hotkey_parse(&g_hk_rewind,rew);
+}
+static int hotkey_down(const SmsHotkey *k){
+    if(!k->bound)return 0;
+    const uint8_t *keys=SDL_GetKeyboardState(NULL);SDL_Keymod m=SDL_GetModState();
+    return keys[k->code]&&(!!(m&KMOD_SHIFT))==k->shift&&(!!(m&KMOD_CTRL))==k->ctrl&&(!!(m&KMOD_ALT))==k->alt;
+}
+#endif
+
+static int rewind_capture(void *ctx,uint32_t tick,uint8_t **data,size_t *capacity,size_t *size){
+    (void)ctx;(void)tick;size_t need=glue_snap_bound();*size=0;
+    if(!need)return 0;
+    if(*capacity<need||*capacity-need>4096u){uint8_t *next=(uint8_t*)realloc(*data,need);if(!next)return 0;*data=next;*capacity=need;}
+    *size=glue_snap_save(*data,*capacity);return *size!=0;
+}
+static int rewind_restore(void *ctx,uint32_t tick,const uint8_t *data,size_t len){(void)ctx;(void)tick;return glue_snap_load(data,len);}
+
+static bool g_window_live;
+/* Present the tick just run, nothing else (rewind; netplay stalls poll only). */
+static bool present_only(void){
+#ifdef SMS_HAVE_SDL
+    if(g_window_live)return host_present(glue_render_current(),SMS_SCREEN_W,SMS_SCREEN_H);
+#endif
+    return true;
+}
+
+static void run_local(void){
+    int rw_on,rw_depth,rw_interval;sms_settings_rewind(&rw_on,&rw_depth,&rw_interval);
+    /* Rewind is a player feature: only with a live window (headless capture,
+     * routes and benchmarks keep their exact cost). */
+    RbeSnapRing *ring=rw_on&&g_window_live?rbe_snap_ring_create((uint32_t)rw_depth):NULL;
+    const RbeSnapVTable vt={NULL,NULL,rewind_restore};
+    int was_save=0,was_load=0,rewinding=0;
+    char msg[200];
+#ifdef SMS_HAVE_SDL
+    if(g_window_live)hotkeys_load();
+#endif
+    for(;;){
+        int save=0,load=0,rew=0;
+#ifdef SMS_HAVE_SDL
+        if(g_window_live){save=hotkey_down(&g_hk_save);load=hotkey_down(&g_hk_load);rew=hotkey_down(&g_hk_rewind);}
+#endif
+        if(rew&&ring&&rbe_snap_ring_count(ring)){
+            if(!rewinding){rewinding=1;notice("Rewinding");}
+            uint32_t t=rbe_snap_ring_newest_tick(ring);
+            if(!rbe_snap_ring_load(ring,t,&vt)){notice("Rewind failed");break;}
+            if(rbe_snap_ring_count(ring)>1)rbe_snap_ring_drop_tick(ring,t);
+            glue_set_tick_silent(true);int r=glue_tick();glue_set_tick_silent(false);
+            if(r!=0||!present_only())break;
+            continue;
+        }
+        if(rewinding){rewinding=0;notice("Resumed");}
+        if(save&&!was_save){sms_slots_save(0,glue_frame_count(),msg,sizeof msg);notice(msg);}
+        if(load&&!was_load){if(sms_slots_load(0,msg,sizeof msg)&&ring)rbe_snap_ring_clear(ring);notice(msg);}
+        was_save=save;was_load=load;
+        if(sms_slots_poll(msg,sizeof msg))notice(msg);
+        notice_tick();
+        if(glue_tick()!=0)break;
+        if(ring&&rw_interval>0&&glue_frame_count()%(uint64_t)rw_interval==0)
+            (void)rbe_snap_ring_capture(ring,(uint32_t)glue_frame_count(),rewind_capture,NULL);
+        if(glue_host_frame())break;
+    }
+    if(ring)rbe_snap_ring_destroy(ring);
+}
+
+#if SMSGG_NETPLAY
+static void netplay_replay_tick(uint8_t a,uint8_t b){
+    glue_set_pad1(a);glue_set_pad2(b);
+    glue_set_tick_silent(true);glue_tick();glue_set_tick_silent(false);
+}
+/* 0 = the match ended normally (frame limit / window closed), 1 = it ended
+ * on the network side (peer gone, refusal) -- the launcher reopens its room. */
+static int run_netplay(const SmsNetplayConfig *cfg){
+    char image[256];
+    snprintf(image,sizeof image,"smsgg-config/1\nplatform=%s\nplan=%s\n",
+             g_game_spec.platform==GAME_PLATFORM_GG?"gg":"sms",sms_services_plan_sha());
+    sms_netplay_set_config_image(image);
+    sms_netplay_set_tick_runner(netplay_replay_tick);
+    if(sms_netplay_start(cfg)!=0){fprintf(stderr,"[session] netplay could not start\n");return 1;}
+    int network_end=0;
+    for(;;){
+        uint8_t local=glue_get_pad1();
+#ifdef SMS_HAVE_SDL
+        if(g_window_live&&!g_automated_input&&!sms_services_input_override())local=host_get_pad1();
+#endif
+        sms_netplay_stage_local(local);
+        if(!sms_netplay_poll_admit()){
+            if(sms_netplay_return_requested()){network_end=1;break;}
+#ifdef SMS_HAVE_SDL
+            if(g_window_live&&!host_poll())break;
+#endif
+            sms_netplay_wait_recv(1);
+            continue;
+        }
+        uint8_t a,b;sms_netplay_pads(&a,&b);
+        glue_set_pad1(a);glue_set_pad2(b);
+        if(glue_tick()!=0)break;
+        sms_netplay_finish_frame();
+        if(sms_netplay_return_requested()){network_end=1;break;}
+        if(glue_host_frame())break;
+    }
+    if(network_end){const char *why=sms_netplay_end_reason();fprintf(stderr,"[session] netplay match ended: %s\n",why?why:"returned to the lobby");}
+    sms_netplay_print_summary();
+    sms_netplay_shutdown();
+    return network_end;
+}
+#endif
+
 static bool ends_with(const char *s, const char *suf){
     size_t ls=strlen(s), lf=strlen(suf);
     return ls>=lf && ci_cmp(s+ls-lf, suf)==0;
@@ -326,8 +507,25 @@ int main(int argc, char **argv){
         else {fprintf(stderr,"[runner] unknown or incomplete arg: %s\n", argv[i]);return 2;}
     }
     if(interp){fprintf(stderr,"This host-native build requires generated coverage; interpreter play is unavailable.\n");return 2;}
+    /* A launcher session can come back here: a netplay match that ended on
+     * the network side (peer left, refusal) reopens the launcher on its room
+     * (recomp-ui HOST_NETPLAY.md soft return). */
+    int soft_return=0,lobby_ready=0;
+    char initial_rom[1024];
+play_round:
     if(launcher_mode>=0&&(launcher_mode==1||(want_window&&!hidden&&!capture_mode&&!route&&!g_press_n&&!input_script))){
-        int result=sms_launcher(rom,picked_rom,sizeof picked_rom);
+#if SMSGG_NETPLAY && defined(SMS_HAVE_SDL)
+        if(!lobby_ready&&sms_identity_init_build()){
+            lobby_ready=1;
+            char version[64];snprintf(version,sizeof version,"1+%08x",(unsigned)sms_identity_build_fp32());
+            sms_host_lobby_init(g_game_spec.display_name,version,NULL,
+                                g_game_spec.platform==GAME_PLATFORM_GG?"gg":"sms");
+        }
+#endif
+        (void)lobby_ready;
+        snprintf(initial_rom,sizeof initial_rom,"%s",rom?rom:"");
+        int result=sms_launcher(initial_rom[0]?initial_rom:NULL,picked_rom,sizeof picked_rom,soft_return);
+        soft_return=0;
         if(result!=0)return result==1?0:1;
         rom=picked_rom;want_window=true;win_scale=sms_settings_window_scale();launcher_used=true;
     }
@@ -451,12 +649,30 @@ int main(int argc, char **argv){
     if (audio_on || g_benchmark) glue_set_audio_sink(audio_sink);
 
     if(!sms_services_init(rom,debug_port,pause_at,show_at_ready,want_window,status_path))return 1;
+    g_window_live=g_service_window;
+#if SMSGG_NETPLAY
+    SmsNetplayConfig netplay_cfg;sms_netplay_config_defaults(&netplay_cfg);sms_netplay_apply_env(&netplay_cfg);
+    if(launcher_used)(void)sms_launcher_take_netplay(&netplay_cfg);
+#endif
     start_cpu = cpu_seconds();
     if (interp){
         fprintf(stderr,"[runner] ORACLE reference mode (superzazu interpreter)\n");
         glue_run_interp();
-    } else {
+    } else if(!glue_fibers_available()){
+        fprintf(stderr,"[session] no exec-fiber backend on this platform: direct execution, "
+                       "save states, rewind and netplay unavailable\n");
         glue_run();
+    } else {
+        if(!sms_identity_init()){fprintf(stderr,"[session] build identity unavailable\n");return 1;}
+        if(!glue_start())return 1;
+        (void)sms_slots_init("states",sms_identity_build_hex(),sms_identity_rom_hex(),sms_services_plan_sha(),is_gg);
+#if SMSGG_NETPLAY
+        if(netplay_cfg.enabled)soft_return=run_netplay(&netplay_cfg)&&launcher_used;
+        else
+#endif
+        run_local();
+        sms_slots_shutdown();
+        glue_finish();
     }
 
     if (benchmark_out){
@@ -497,5 +713,12 @@ int main(int argc, char **argv){
     bool ok=services_ok&&!coverage_route_failed();
     if (report && !glue_write_report(report))ok=false;
     coverage_route_close();
+#if SMSGG_NETPLAY && defined(SMS_HAVE_SDL)
+    if(soft_return&&ok){
+        sms_host_lobby_prepare_rematch();
+        g_service_window=g_window_live=g_audio_live=false;
+        goto play_round;
+    }
+#endif
     return ok?0:1;
 }

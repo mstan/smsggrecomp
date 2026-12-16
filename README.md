@@ -81,6 +81,30 @@ for instruction diagnostics, `-ReferenceVDP` for the scalar renderer, or
 The standalone Windows x64 `SmsRecomp.exe` is available in the engine release;
 it translates supported owned cartridges to C and is not a game launcher.
 
+## Save states, rewind and netplay
+
+The game runs on an rbengine exec fiber and yields at every frame boundary,
+so one section table (`runner/sms_state.h`) serves every snapshot consumer:
+
+- **Save states** (QuickSave `F5`, QuickLoad `Shift+F5`, rebindable in the
+  launcher) are written by recomp-persistence-core's slot store under
+  `states/`. A state is stamped with the executable's SHA-256, the ROM and
+  the content-mod plan; any other build refuses it (no migration). A state
+  holds the guest only; loading it resumes through a function-boundary
+  trampoline: the interpreter finishes the interrupted routine and native code
+  takes over at the next recompiled entry.
+- **Rewind** (hold `F8`) keeps in-process snapshots in rbengine's tick ring
+  (Settings > Rewind: on/off, buffer, interval).
+- **Netplay** (off by default; build with `-DSMSGG_NETPLAY=ON`. Launcher
+  Netplay page: online lobby, LAN, Direct IP; two seats)
+  is recomp-net's rollback driver over the same snapshots. CPU features,
+  backends and the qualified profile are exchanged once before frame 0 with
+  the exact build/ROM/configuration identity; a mismatch refuses the match.
+  States and rewind are not offered online.
+
+Where rbengine has no exec-fiber backend the runner keeps the direct call
+model and says these features are unavailable.
+
 ## How it works
 
 The recompiler (`recompiler/src/`) decodes every reachable Z80 instruction in
@@ -123,6 +147,8 @@ Key pieces:
 | `external/z80-recomp-core/` | Shared `Z80State`, generated host ABI, and verified instruction semantics. |
 | `runner/include/` | Compatibility forwarding headers for existing generated SMS/GG source. |
 | `runner/external/superzazu/` | Vendored MIT Z80 core — interpreter + codegen reference. |
+| `runner/netplay/` | Netplay facade and launcher lobby adapter over recomp-net. |
+| `external/recomp-net/`, `external/rbengine/` | Shared sessions/transport and snapshot ring / exec fiber. |
 | `tools/` | Platform-agnostic probes and the release packager. |
 | `docs/` | Design notes. |
 | _(per-game repos)_ | Each game has its own companion repo — see **Per-game runner repos** above. |

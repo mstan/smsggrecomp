@@ -1,5 +1,6 @@
 /* Host-owned SMS/GG policy; shared UI edits the same bindings consumed by RI. */
 #include "services.h"
+#include "glue.h"
 #include "game_spec.h"
 #include "content_mods.h"
 #include "recomp_persistence/atomic_file.h"
@@ -10,14 +11,18 @@
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include "recomp_launcher.h"
+#if SMSGG_NETPLAY
+#include "netplay/sms_host_lobby.h"
+#endif
 #endif
 static int recording=1,volume=100,audio=1;
+static int rewind_enabled=1,rewind_depth=100,rewind_interval=4;
 static int window_scale=3,fullscreen;
 static ri_player player;
 static char device[128];
 static char error[160];
 static int save_settings(void){
- char text[4096];int n=snprintf(text,sizeof text,"recording=%d\nvolume=%d\naudio=%d\nwindow_scale=%d\nfullscreen=%d\nsources=%u\ndeadzone=%u\nguid=%s\nphysical=%s\nname=%s\naudio_device=%s\n",recording,volume,audio,window_scale,fullscreen,player.sources,player.deadzone_pct,player.guid,player.physical_key,player.name,device);
+ char text[4096];int n=snprintf(text,sizeof text,"recording=%d\nvolume=%d\naudio=%d\nwindow_scale=%d\nfullscreen=%d\nsources=%u\ndeadzone=%u\nguid=%s\nphysical=%s\nname=%s\naudio_device=%s\nrewind=%d\nrewind_depth=%d\nrewind_interval=%d\n",recording,volume,audio,window_scale,fullscreen,player.sources,player.deadzone_pct,player.guid,player.physical_key,player.name,device,rewind_enabled,rewind_depth,rewind_interval);
  for(int i=0;i<7;i++)n+=snprintf(text+n,sizeof text-(size_t)n,"key%d=%u\npad%d=%u\n",i,player.key_binding[i],i,player.pad_binding[i]);
  return n>0&&(size_t)n<sizeof text&&recomp_atomic_file_store("smsgg-settings.ini",text,(size_t)n);
 }
@@ -42,6 +47,9 @@ void sms_settings_load(void){
   else if(!strcmp(line,"physical"))snprintf(player.physical_key,sizeof player.physical_key,"%s",value);
   else if(!strcmp(line,"name"))snprintf(player.name,sizeof player.name,"%s",value);
   else if(!strcmp(line,"audio_device"))snprintf(device,sizeof device,"%s",value);
+  else if(!strcmp(line,"rewind"))rewind_enabled=atoi(value)!=0;
+  else if(!strcmp(line,"rewind_depth")){int v=atoi(value);if(v>=10&&v<=1000)rewind_depth=v;}
+  else if(!strcmp(line,"rewind_interval")){int v=atoi(value);if(v>=1&&v<=60)rewind_interval=v;}
   else for(int i=0;i<7;i++){char key[16];snprintf(key,sizeof key,"key%d",i);if(!strcmp(line,key)){unsigned v=(unsigned)strtoul(value,NULL,10);if(v<RI_MAX_KEYS)player.key_binding[i]=(uint16_t)v;}
    snprintf(key,sizeof key,"pad%d",i);if(!strcmp(line,key))player.pad_binding[i]=(uint32_t)strtoul(value,NULL,10);}
  }
@@ -53,6 +61,7 @@ const char *sms_settings_audio_device(void){return device;}
 bool sms_settings_audio_enabled(void){return audio!=0;}
 int sms_settings_window_scale(void){return window_scale;}
 int sms_settings_fullscreen(void){return fullscreen;}
+void sms_settings_rewind(int *enabled,int *depth,int *interval){*enabled=rewind_enabled;*depth=rewind_depth;*interval=rewind_interval;}
 bool sms_recording_enabled(void){return recording!=0;}
 bool sms_recording_set(bool enabled){int previous=recording;recording=enabled?1:0;if(!save_settings()){recording=previous;snprintf(error,sizeof error,"Could not save diagnostics preference");return false;}return true;}
 #ifdef SMS_HAVE_SDL
@@ -100,8 +109,13 @@ static int resource_import(void *ctx,const char *package,const char *feature,con
  int ok=resource_set(ctx,package,feature,resource,path);if(!ok&&why&&cap)snprintf(why,cap,"%s",sms_content_error());
  if(ok&&progress)progress(user,1,"Original content extracted");return ok;
 }
-int sms_launcher(const char *initial,char *rom,size_t cap){
+#if SMSGG_NETPLAY
+static SmsNetplayConfig launch_netplay;static int launch_netplay_valid;
+int sms_launcher_take_netplay(SmsNetplayConfig *out){if(!launch_netplay_valid)return 0;*out=launch_netplay;launch_netplay_valid=0;return 1;}
+#endif
+int sms_launcher(const char *initial,char *rom,size_t cap,int soft_return){
  RecompLauncherCSettings settings;memset(&settings,0,sizeof settings);
+ settings.rewind_enabled=rewind_enabled;settings.rewind_depth=rewind_depth;settings.rewind_interval=rewind_interval;
  settings.window_scale=window_scale;settings.fullscreen=fullscreen;settings.enable_audio=audio;settings.audio_freq=48000;settings.volume=volume;settings.deadzone[0]=(int)player.deadzone_pct;
  settings.player_src[0]=(player.sources&RI_SOURCE_GAMEPAD)?2:(player.sources&RI_SOURCE_KEYBOARD)?1:0;
  snprintf(settings.player_gamepad_guid[0],sizeof settings.player_gamepad_guid[0],"%s",player.guid);
@@ -113,8 +127,26 @@ int sms_launcher(const char *initial,char *rom,size_t cap){
  RecompLauncherCGameInfo info={0};info.name=g_game_spec.display_name;info.region="USA / Europe";info.platform=g_game_spec.platform==GAME_PLATFORM_GG?"GAME GEAR":"MASTER SYSTEM";
  info.num_players=1;info.expected_crc=g_game_spec.expected_rom_crc32;info.has_expected_crc=1;info.rom_noun="ROM";info.settings_bindings=1;info.mods=&mods;
  info.config_path="smsgg-ui.ini";info.keybinds_path="smsgg-keybinds.ini";
+#ifdef RECOMP_LAUNCHER_HAS_REWIND_DEPTH
+ info.has_rewind_depth=glue_fibers_available()?1:0;
+#endif
+#if SMSGG_NETPLAY
+ if(glue_fibers_available()){info.netplay_supported=1;info.netplay=sms_host_lobby_callbacks();if(soft_return)sms_host_lobby_begin_soft_return(&info);}
+#else
+ (void)soft_return;
+#endif
  const char *patterns[]={g_game_spec.platform==GAME_PLATFORM_GG?"*.gg":"*.sms"};info.rom_patterns=patterns;info.num_rom_patterns=1;
  int result=recomp_launcher_run_window(g_game_spec.display_name,&settings,&info,NULL,initial,rom,cap);
+ rewind_enabled=settings.rewind_enabled!=0;
+ if(settings.rewind_depth>=10&&settings.rewind_depth<=1000)rewind_depth=settings.rewind_depth;
+ if(settings.rewind_interval>=1&&settings.rewind_interval<=60)rewind_interval=settings.rewind_interval;
+#if SMSGG_NETPLAY
+ launch_netplay_valid=0;
+ if(result==0&&settings.netplay_launch.enabled){
+  if(sms_host_lobby_config_from_launch(&settings.netplay_launch,&launch_netplay)==0)launch_netplay_valid=1;
+  else fprintf(stderr,"smsgg_netplay: launch refused\n");
+ }
+#endif
  volume=settings.volume;audio=settings.enable_audio;window_scale=settings.window_scale;fullscreen=settings.fullscreen;player.deadzone_pct=(unsigned)settings.deadzone[0];
  player.sources=settings.player_src[0]==2?RI_SOURCE_GAMEPAD:settings.player_src[0]==1?RI_SOURCE_KEYBOARD:RI_SOURCE_NONE;
  snprintf(player.guid,sizeof player.guid,"%s",settings.player_gamepad_guid[0]);player.physical_key[0]=0;
@@ -124,5 +156,5 @@ int sms_launcher(const char *initial,char *rom,size_t cap){
  return result;
 }
 #else
-int sms_launcher(const char *initial,char *rom,size_t cap){(void)initial;(void)rom;(void)cap;return 2;}
+int sms_launcher(const char *initial,char *rom,size_t cap,int soft_return){(void)initial;(void)rom;(void)cap;(void)soft_return;return 2;}
 #endif

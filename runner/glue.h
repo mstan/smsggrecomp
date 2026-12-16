@@ -14,9 +14,32 @@ bool     glue_load_rom(const char *path);
 /* Initialise bus/VDP/CPU for a fresh run. frame_limit==0 means run forever. */
 void     glue_init(bool is_gg, uint64_t frame_limit);
 
-/* Enter the game at the reset vector. Returns when the frame limit is hit
- * (the reset routine itself never returns; a longjmp unwinds out of it). */
+/* Enter the game at the reset vector and run to the frame limit / a stop
+ * request from a host callback, then print the run statistics. */
 void     glue_run(void);
+
+/* Tick API (the game runs on an rbengine exec fiber where one exists):
+ *   glue_start()       prepare the game context at the reset vector
+ *   glue_tick()        run one video frame of guest time, from one frame
+ *                      boundary to the next; 0, or -1 once the game ended
+ *   glue_host_frame()  the host's work for the frame just run (scripted
+ *                      input, boundary services, audio sink, present, frame
+ *                      limit); nonzero = stop
+ *   glue_finish()      end of run: statistics
+ * Replayed and rewound ticks call glue_tick() alone, with
+ * glue_set_tick_silent(true) so their sound never reaches the host. Without
+ * a fiber backend (glue_fibers_available() false) only glue_run() works. */
+bool     glue_fibers_available(void);
+bool     glue_start(void);
+int      glue_tick(void);
+int      glue_host_frame(void);
+void     glue_finish(void);
+void     glue_set_tick_silent(bool silent);
+/* The PSG output of the last tick (interleaved stereo frames). */
+const int16_t *glue_tick_audio(size_t *frames);
+/* The picture of the tick just run, as glue_host_frame would hand it to the
+ * frame callback (NULL when the host consumes VDP jobs instead of pixels). */
+const uint32_t *glue_render_current(void);
 
 /* Oracle reference run: execute the WHOLE game under the vendored superzazu
  * Z80 interpreter (instead of the recompiled code) over the SAME bus / VDP /
@@ -65,9 +88,11 @@ enum {
     SMS_PAD_START = 0x40
 };
 
-/* Set the live controller state for player 1 / 2 (an SMS_PAD_* bitmask). The
- * SDL host refreshes these from the keyboard each frame; headless runs leave
- * them 0, so the ports read idle. */
+/* Request the controller state for player 1 / 2 (an SMS_PAD_* bitmask) for
+ * the next tick; it is sealed at that tick's start (the SMS Pause edge
+ * latches its NMI there). The SDL host refreshes these from the keyboard
+ * each frame; headless runs leave them 0, so the ports read idle.
+ * glue_get_pad1() returns the pending request. */
 void     glue_set_pad1(uint8_t pressed);
 uint8_t  glue_get_pad1(void);
 uint64_t glue_nmi_count(void);
@@ -79,11 +104,11 @@ void     glue_set_pad2(uint8_t pressed);
  * instead. Pass NULL to disable. */
 void     glue_set_input_cb(uint8_t (*cb)(uint64_t frame));
 
-/* Register an audio sink. When set, the PSG is synthesised in lockstep with
- * the VDP (on every run path) and each completed video frame's output is
- * handed to `sink` as interleaved-stereo S16 frames (L,R per frame) at
- * glue_audio_sample_rate() Hz. Pass NULL to disable (the default: headless
- * oracle/diff runs synthesise nothing). */
+/* Register an audio sink. The PSG is always synthesised in lockstep with the
+ * VDP (on every run path; it is simulation state for snapshots and netplay);
+ * when a sink is set, each live frame's output is handed to it on the host
+ * side as interleaved-stereo S16 frames (L,R per frame) at
+ * glue_audio_sample_rate() Hz. Replayed and rewound ticks hand nothing. */
 void     glue_set_audio_sink(void (*sink)(const int16_t *stereo_frames, size_t frame_count));
 uint32_t glue_audio_sample_rate(void);
 

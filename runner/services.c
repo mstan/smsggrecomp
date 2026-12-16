@@ -212,6 +212,7 @@ int sms_services_init(const char *rom,unsigned port,uint64_t stop,bool show,bool
  save_status();return !failed;
 }
 void sms_services_pad(uint8_t mask){if(!override)input=mask;}
+const char *sms_services_plan_sha(void){return plan_sha;}
 bool sms_services_input_override(void){
 #if SMSGG_STANDARD_REVIEW
  if(review&&(review_pending||review_ready))return true;
