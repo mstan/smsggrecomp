@@ -49,6 +49,12 @@ function(sms_add_game TARGET)
     option(SMSGG_ENABLE_GPU "Enable faithful GPU internal resolution" ON)
     option(SMSGG_NATIVE_EXECUTION "Use qualified native CPU and PSG jobs" ON)
     option(SMSGG_REFERENCE_VDP "Use the scalar reference VDP" OFF)
+    # Netplay (recomp-net, rollback over rbengine) is built in by default so
+    # every title inherits it; it needs the exec-fiber backend (rbengine
+    # retcomm_rbengine_fiber) and is left out, said loudly, where that backend
+    # does not exist. ICE (libjuice) carries online peer-to-peer matches.
+    option(SMSGG_NETPLAY "Build netplay (recomp-net + rbengine rollback)" ON)
+    option(SMSGG_NETPLAY_ICE "Build the recomp-net ICE transport for online matches" ON)
     set(SMSGG_OPTIMIZATION "O2" CACHE STRING "Native compiler optimization")
     set_property(CACHE SMSGG_OPTIMIZATION PROPERTY STRINGS O1 O2 O3)
     if(NOT SMSGG_OPTIMIZATION MATCHES "^O[123]$")
@@ -93,8 +99,30 @@ function(sms_add_game TARGET)
         foreach(core sega-psg-core recomp-mod-core recomp-audio-core recomp-input-core recomp-diagnostics-core recomp-persistence-core)
             add_subdirectory("${_engine}/external/${core}" "${CMAKE_BINARY_DIR}/shared/${core}")
         endforeach()
+        # rbengine: snapshot ring (rewind, rollback) and the exec fiber the
+        # game runs on (in-process snapshots of a suspended game).
+        set(RBE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${_engine}/external/rbengine" "${CMAKE_BINARY_DIR}/shared/rbengine" EXCLUDE_FROM_ALL)
+        set(_smsgg_fibers OFF)
+        if(TARGET retcomm_rbengine_fiber)
+            set(_smsgg_fibers ON)
+        else()
+            message(WARNING "SMS/GG: no rbengine exec-fiber backend for ${CMAKE_SYSTEM_PROCESSOR}; "
+                            "direct execution only -- save states, rewind and netplay are unavailable")
+        endif()
+        set(_smsgg_netplay OFF)
+        if(SMSGG_NETPLAY AND _smsgg_fibers)
+            set(_smsgg_netplay ON)
+            set(RNET_ENABLE_ICE ${SMSGG_NETPLAY_ICE} CACHE BOOL "" FORCE)
+            set(RNET_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+            set(RNET_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${_engine}/external/recomp-net" "${CMAKE_BINARY_DIR}/shared/recomp-net" EXCLUDE_FROM_ALL)
+        elseif(SMSGG_NETPLAY)
+            message(WARNING "SMS/GG: netplay needs the exec-fiber backend; built without netplay")
+        endif()
         add_library(smsgg_runtime STATIC
             "${_engine}/runner/main.c" "${_engine}/runner/glue.c"
+            "${_engine}/runner/sms_slots.cpp" "${_engine}/runner/sms_identity.c"
             "${_engine}/runner/services.c" "${_engine}/runner/launcher.c"
             "${_engine}/runner/content_mods.cpp" "${_engine}/recompiler/src/toml.c"
             "${_engine}/runner/coverage_route.c" "${_engine}/runner/video/sms_vdp.c"
@@ -121,7 +149,18 @@ function(sms_add_game TARGET)
             set_property(SOURCE "${_engine}/runner/services.c" APPEND PROPERTY COMPILE_DEFINITIONS SMSGG_REVIEW_BUILD="${_smsgg_head}")
             target_link_libraries(smsgg_runtime PUBLIC recomp-diagnostics-core::review)
         endif()
-        target_compile_definitions(smsgg_runtime PRIVATE SMSGG_HAVE_GAME_LAYOUT SMS_NATIVE_HOOKS SMS_NATIVE_DISPATCH SMS_NATIVE_EVENTS SMS_NATIVE_SPANS)
+        target_compile_definitions(smsgg_runtime PRIVATE SMSGG_HAVE_GAME_LAYOUT SMS_NATIVE_HOOKS SMS_NATIVE_DISPATCH SMS_NATIVE_EVENTS SMS_NATIVE_SPANS
+            SMSGG_FIBERS=$<BOOL:${_smsgg_fibers}> SMSGG_NETPLAY=$<BOOL:${_smsgg_netplay}>)
+        target_link_libraries(smsgg_runtime PUBLIC retcomm_rbengine)
+        if(_smsgg_fibers)
+            # PUBLIC: the generated code runs on the fiber, so the title target
+            # takes the fiber's stack-probe and shadow-stack requirements too.
+            target_link_libraries(smsgg_runtime PUBLIC retcomm_rbengine_fiber)
+        endif()
+        if(_smsgg_netplay)
+            target_sources(smsgg_runtime PRIVATE "${_engine}/runner/netplay/sms_netplay.c")
+            target_link_libraries(smsgg_runtime PUBLIC recomp_net)
+        endif()
         target_include_directories(smsgg_runtime PUBLIC "${_engine}/runner" "${_engine}/runner/include"
             "${_engine}/recompiler/src"
             "${_engine}/external/recomp-presentation-core/include")
@@ -137,6 +176,10 @@ function(sms_add_game TARGET)
                 target_compile_definitions(smsgg_runtime PUBLIC SMS_GPU)
             endif()
             recomp_target_launcher_ui(smsgg_runtime CONSOLE smsgg)
+            if(_smsgg_netplay)
+                target_sources(smsgg_runtime PRIVATE "${_engine}/runner/netplay/sms_host_lobby.c")
+                recomp_target_launcher_netplay(smsgg_runtime)
+            endif()
         endif()
     endif()
     add_executable(${TARGET} ${_sources})

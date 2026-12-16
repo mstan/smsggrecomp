@@ -72,4 +72,6 @@ bool host_poll(void);
 void host_show(void);
 void host_audio_pause(bool);
 const char *host_controller_label(void);
+/* A short status line shown in the window title (NULL clears it). */
+void host_set_notice(const char *text);
 #endif /* HOST_SDL_H */

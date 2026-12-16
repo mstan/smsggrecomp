@@ -164,6 +164,13 @@ bool host_poll(void){
     while(SDL_PollEvent(&e))if(e.type==SDL_QUIT||(e.type==SDL_KEYDOWN&&e.key.keysym.sym==SDLK_ESCAPE))quit=true;
     input_update();return !quit;
 }
+static char g_base_title[128];
+void host_set_notice(const char *text){
+    if(!g_win)return;
+    if(!g_base_title[0])snprintf(g_base_title,sizeof g_base_title,"%s",SDL_GetWindowTitle(g_win));
+    if(text&&*text){char t[320];snprintf(t,sizeof t,"%s - %s",g_base_title,text);SDL_SetWindowTitle(g_win,t);}
+    else SDL_SetWindowTitle(g_win,g_base_title);
+}
 void host_show(void){if(g_win&&g_hidden){SDL_ShowWindow(g_win);g_hidden=false;}}
 
 /* ---- headless presented-frame capture (--capture-out) ----

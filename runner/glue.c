@@ -7,8 +7,19 @@
  * instruction; when the cycle counter reaches the next scheduled VDP event,
  * sms_sync() advances the VDP line-by-line, latches line/frame interrupts, and
  * - when IFF1 is set - takes the IM1 interrupt by calling the handler at
- * 0x0038 (its RET unwinds back here). The frame limit longjmps out of the
- * running game for a clean headless shutdown.
+ * 0x0038 (its RET unwinds back here).
+ *
+ * The game runs on its own fiber (fiber_compat.h) with an engine-owned stack.
+ * Each completed video frame yields back to the scheduler, so one tick is
+ * glue_step() and the host does its frame work between ticks. Rollback,
+ * rewind and the in-process cold reset snapshot that suspended fiber with the
+ * guest state (sms_state.c). A disk save holds guest state only; loading one
+ * restarts the fiber in the resume trampoline, which interprets the rest of
+ * the interrupted routine and re-enters native code at the next recompiled
+ * function entry (a function-boundary bridge). Builds without the assembly
+ * fiber switch (SMSGG_FIBERS=0) keep the direct call model: the frame
+ * callback runs on the game stack, disk states still load through the
+ * trampoline, and rollback/rewind are unavailable.
  *
  * call_by_address() is GENERATED (<prefix>_dispatch.c); this file provides the
  * sms_dispatch_miss() it falls back to, plus sms_sync/sms_halt/the bus.
@@ -21,6 +32,10 @@
 #include "png_write.h"
 #include "../common/sms_cartridge.h"
 #include "audio/sn76489.h"
+#include "sms_state.h"
+#if SMSGG_FIBERS
+#include "retcomm_rbengine/exec_fiber.h"
+#endif
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
 #endif
@@ -56,8 +71,43 @@ static uint64_t  g_next_line_cyc;
 static uint64_t  g_frame;
 static uint64_t  g_frame_limit;
 static uint64_t  g_elapsed_cyc;
-static jmp_buf   g_quit_env;
+static jmp_buf   g_quit_env;     /* direct (no-fiber) model: unwind the game stack */
 static bool      g_running;
+
+/* ---- execution context ---- */
+#if SMSGG_FIBERS
+static rbe_fiber_t s_main_fiber, s_game_fiber;
+#endif
+static int       s_game_finished;   /* the reset routine returned (never expected) */
+static int       s_entry_resume;    /* the fiber's next start runs the resume trampoline */
+static int       g_cpu_in_hz;       /* the live register file is the interpreter's g_hz */
+static uint64_t  s_hz_base;         /* absolute cycle of g_hz.cyc == 0 while g_cpu_in_hz */
+/* Which context the frame boundary in progress was raised from (set right
+ * before every advance_vdp that can complete a frame). A disk state needs it
+ * to name the architectural resume point; see glue_state_save_guest. */
+enum { SYNC_NATIVE = 0, SYNC_HALT = 1, SYNC_HZ = 2 };
+static int       s_sync_kind;
+static int       s_halt_sync;       /* sms_halt -> sms_sync handoff */
+/* Native IRQ/NMI accepted out of sms_halt push the HALT address itself
+ * (g_dbg_pc) and continue after the HALT through the C return. A resumed
+ * state replays that: a RET that pops one of these slots continues at
+ * HALT+1, exactly where the native caller would have. */
+#define SMS_HALT_FRAMES 8
+static struct { uint16_t sp, pc; } s_halt_frames[SMS_HALT_FRAMES];
+static int       s_halt_depth;
+static bool      s_tick_silent;     /* replay/rewind tick: produce no audio for the host */
+static int16_t   s_tick_audio[2*8192];  /* one tick's PSG output (stereo frames) */
+static size_t    s_tick_audio_frames;
+static void tick_audio_sink(const int16_t *frames, size_t n){
+    size_t room=sizeof s_tick_audio/sizeof s_tick_audio[0]/2-s_tick_audio_frames;
+    if(n>room)n=room;
+    memcpy(s_tick_audio+2*s_tick_audio_frames,frames,n*2*sizeof *frames);
+    s_tick_audio_frames+=n;
+}
+static int glue_after_tick(void);
+static void resume_run(void);
+static void seal_pads(void);
+int call_by_address_native(uint16_t addr);   /* generated dispatch, no fallback */
 
 /* ---- always-on timing instrumentation (PRINCIPLES #17: query, don't probe) --
  * g_frame counts VDP frame boundaries (== real VBlanks). g_irq_taken counts how
@@ -125,9 +175,10 @@ void glue_set_native_output(bool needed){g_native_output=needed;}
  * advance_vdp() (the single VDP-timing choke point shared by the recomp,
  * hybrid, and interp paths) so audio stays in lockstep with video on every
  * path; g_psg_cyc tracks the absolute Z80 cycle already fed to the PSG.
- * Synthesis only runs when an audio sink is attached, so headless oracle/diff
- * runs pay nothing. The sink is handed interleaved-stereo frames each video
- * frame (the SDL audio host or a WAV writer). */
+ * Synthesis always runs (it is snapshotted simulation state); each tick's
+ * output is collected at the frame boundary and handed to the sink, when one
+ * is attached, as interleaved-stereo frames (the SDL audio host or a WAV
+ * writer). Replayed and rewound ticks hand nothing to the host. */
 static bool      g_is_gg;
 static uint64_t  g_psg_cyc;
 static void    (*g_audio_sink)(const int16_t *stereo_frames, size_t frame_count);
@@ -136,6 +187,7 @@ static void    (*g_audio_sink)(const int16_t *stereo_frames, size_t frame_count)
  * by the host each frame; read (active-low) by sms_io_in. Both run paths read
  * through the same sms_io_in, so input reaches recomp and hybrid/interp alike. */
 static uint8_t   g_pad1, g_pad2;
+static uint8_t   s_next_pad1, s_next_pad2;  /* host request; sealed at the next tick start */
 static bool      g_pause_held,g_nmi_pending;
 static uint64_t  g_nmi_count;
 static uint64_t  g_mod_pulse_release;
@@ -145,13 +197,13 @@ static unsigned g_mod_hook_count,g_mod_applied[32],g_mod_applied_count;
 static bool g_mod_transaction;
 static struct {uint8_t pad;bool held,pending;uint64_t deadline,release;} g_console_before;
 static int console_hook_apply(void *unused){
-    (void)unused;g_console_before.pad=g_pad1;g_console_before.held=g_pause_held;g_console_before.pending=g_nmi_pending;
+    (void)unused;g_console_before.pad=s_next_pad1;g_console_before.held=g_pause_held;g_console_before.pending=g_nmi_pending;
     g_console_before.deadline=g_sync_deadline;g_console_before.release=g_mod_pulse_release;
-    glue_set_pad1((uint8_t)(g_pad1|SMS_PAD_START));g_mod_pulse_release=g_frame+1;return 1;
+    glue_set_pad1((uint8_t)(s_next_pad1|SMS_PAD_START));g_mod_pulse_release=g_frame+1;return 1;
 }
 static void console_hook_finish(void *unused,int committed){
     (void)unused;if(committed)return;
-    g_pad1=g_console_before.pad;g_pause_held=g_console_before.held;g_nmi_pending=g_console_before.pending;
+    s_next_pad1=g_console_before.pad;g_pause_held=g_console_before.held;g_nmi_pending=g_console_before.pending;
     g_sync_deadline=g_console_before.deadline;g_mod_pulse_release=g_console_before.release;
 }
 static uint8_t (*g_input_cb)(uint64_t frame);   /* headless scripted input */
@@ -492,19 +544,42 @@ void sms_io_out(uint8_t p, uint8_t v){
 }
 
 /* ====================== timing + interrupts ====================== */
+/* The simulation half of a frame boundary: count the frame, end the console
+ * pulse, collect the tick's PSG output, then hand control to the scheduler
+ * (fiber model) or run the host half in place (direct model). */
 static void frame_completed(void){
     g_frame++;
-    if(g_mod_pulse_release&&g_frame>=g_mod_pulse_release){g_mod_pulse_release=0;glue_set_pad1((uint8_t)(g_pad1&~SMS_PAD_START));}
+    if(g_mod_pulse_release&&g_frame>=g_mod_pulse_release){
+        g_mod_pulse_release=0;g_pad1=(uint8_t)(g_pad1&~SMS_PAD_START);s_next_pad1=(uint8_t)(s_next_pad1&~SMS_PAD_START);
+    }
     { static int armed=-1; if(armed<0){armed=getenv("SMS_IC_TRACE")?1:0;}
       if(armed) fprintf(stderr,"IC %llu %llu\n",(unsigned long long)g_frame,(unsigned long long)g_frame_ic); g_frame_ic=0; }
+    /* The PSG is advanced up to the current cycle in advance_vdp() on every
+     * path; drain the whole tick so the chip state never depends on a host. */
+    s_tick_audio_frames=0;psg_drain(tick_audio_sink);
+#if SMSGG_FIBERS
+    if(s_game_fiber && rbe_fiber_current()==s_game_fiber){rbe_fiber_switch(s_main_fiber);return;}
+#endif
+    /* Direct model (no fiber backend, or the reference interpreter run): the
+     * host half runs here on the game stack. */
+    if(glue_after_tick()&&g_running)longjmp(g_quit_env,1);
+    seal_pads();
+}
+
+/* Apply the host's pad request at the tick start (simulation: the SMS Pause
+ * edge latches an NMI). Replayed ticks reach here with published rows. */
+static void seal_pads(void){
+    bool held=(s_next_pad1&SMS_PAD_START)!=0;
+    if(!g_is_gg&&held&&!g_pause_held){g_nmi_pending=true;g_sync_deadline=g_z80.cyc+1;}
+    g_pause_held=held;g_pad1=s_next_pad1;g_pad2=s_next_pad2;
+}
+
+/* The host half of a frame boundary, on the scheduler side. Nonzero stops the
+ * run (2 = re-enter at the resume trampoline after a disk-state load). */
+static int glue_after_tick(void){
     if (g_input_cb) glue_set_pad1(g_input_cb(g_frame));
-    if (g_boundary_cb && g_boundary_cb(g_frame) && g_running)
-        longjmp(g_quit_env, 1);
-    if (g_audio_sink){
-        /* Drain this frame's PSG output to the sink (interleaved stereo). The
-         * PSG was advanced up to the current absolute cycle in advance_vdp(). */
-        psg_drain(g_audio_sink);
-    }
+    if (g_boundary_cb && g_boundary_cb(g_frame)) return 1;
+    if (g_audio_sink && !s_tick_silent && s_tick_audio_frames) g_audio_sink(s_tick_audio, s_tick_audio_frames);
     if (g_vdp_trace){
         /* End-of-frame VDP state == what the renderer would consume for this
          * frame. Hash each region separately so the diff says WHICH diverged. */
@@ -666,13 +741,22 @@ static void frame_completed(void){
     }
     if (g_frame_cb){                     /* live host: render + present every frame */
         if(g_native_output && !(g_dump_path && g_frame==g_dump_frame))vdp_render_frame(g_fb);
-        if (g_frame_cb(g_native_output?g_fb:NULL, SMS_SCREEN_W, SMS_SCREEN_H) && g_running)
-            longjmp(g_quit_env, 1);      /* user closed the window */
+        if (g_frame_cb(g_native_output?g_fb:NULL, SMS_SCREEN_W, SMS_SCREEN_H))
+            return 1;                    /* user closed the window */
     }
-    if (g_frame_limit && g_frame >= g_frame_limit && g_running)
-        longjmp(g_quit_env, 1);
+    if (g_frame_limit && g_frame >= g_frame_limit)
+        return 1;
+    return 0;
 }
 
+/* Record an interrupt return slot pushed while halted (see s_halt_frames). */
+static int s_from_halt;            /* set by sms_halt around its sms_sync */
+static int halt_frame_push(void){
+    if(!s_from_halt||s_halt_depth>=SMS_HALT_FRAMES)return 0;
+    s_halt_frames[s_halt_depth].sp=g_z80.sp;s_halt_frames[s_halt_depth].pc=g_dbg_pc;s_halt_depth++;
+    s_from_halt=0;return 1;
+}
+static void halt_frame_pop(int pushed){if(pushed&&s_halt_depth>0)s_halt_depth--;}
 static void take_nmi(void){
     /* SMS console Pause is an edge-triggered NMI. Use the already generated
      * vector and ordinary guest stack/return path, with the existing Z80
@@ -681,7 +765,9 @@ static void take_nmi(void){
     g_z80.cyc+=11;g_z80.iff1=false;g_z80.halted=false;
     g_z80.r=(uint8_t)((g_z80.r&0x80)|((g_z80.r+1)&0x7f));
     g_z80.sp=(uint16_t)(g_z80.sp-2);sms_write16(g_z80.sp,g_dbg_pc);
+    int hf=halt_frame_push();
     call_by_address(0x0066);
+    halt_frame_pop(hf);
 }
 static void take_irq(void){
 #ifdef SMS_TRACE_PC
@@ -713,14 +799,18 @@ static void take_irq(void){
         if (armed && (long)g_frame>=lo && (long)g_frame<=hi){
             int fi=g_vdp.frame_irq, li=g_vdp.line_irq;
             uint16_t from=g_dbg_pc, sp0=g_z80.sp;
+            int hf=halt_frame_push();
             call_by_address(0x0038);
+            halt_frame_pop(hf);
             fprintf(stderr,"[irq] f=%llu from=%04X src=%s iff1_after=%d sp:%04X->%04X line=%d\n",
                 (unsigned long long)g_frame, from, fi?"VBL":(li?"LINE":"?"),
                 g_z80.iff1, sp0, g_z80.sp, g_vdp.line);
             return;
         }
     }
+    int hf=halt_frame_push();
     call_by_address(0x0038);             /* IM1 vector; RET unwinds back here */
+    halt_frame_pop(hf);
 }
 
 /* Advance the VDP up to absolute cycle `cyc`, stepping scanlines and firing
@@ -731,10 +821,11 @@ static void advance_vdp(uint64_t cyc){
     if (g_diff_freeze) return;     /* differential harness: VDP frozen during a test run */
     g_elapsed_cyc = cyc;
     /* Keep the PSG in lockstep with the VDP on the same absolute timeline.
-     * Only synthesise when a sink is listening (oracle/diff runs pay nothing).
+     * Always synthesised: the chip is simulation state that snapshots and
+     * netplay digests cover, so it must not depend on whether a host listens.
      * Done before stepping lines so the just-finished frame's samples are
      * available when frame_completed() drains. */
-    if (g_audio_sink && cyc > g_psg_cyc){
+    if (cyc > g_psg_cyc){
         psg_advance((uint32_t)(cyc - g_psg_cyc));
         g_psg_cyc = cyc;
     }
@@ -757,6 +848,8 @@ void sms_set_sync_deadline(void){
 }
 
 void sms_sync(void){
+    const int from_halt = s_halt_sync;
+    s_halt_sync = 0;
     if (++g_sync_depth > g_sync_maxdepth) g_sync_maxdepth = g_sync_depth;
 #ifdef SMS_NATIVE_EVENTS
     /* An asserted IRQ with IFF1 clear schedules instruction-sized syncs.
@@ -764,17 +857,20 @@ void sms_sync(void){
      * advance audio at the original instruction boundary and publish the next
      * deadline directly. Status/enable writes are observed on every call. */
     if(!g_diff_freeze && !g_nmi_pending && !g_z80.iff1 && g_z80.cyc<g_next_line_cyc){
-        if(g_audio_sink && g_z80.cyc>g_psg_cyc){
+        if(g_z80.cyc>g_psg_cyc){
             psg_advance((uint32_t)(g_z80.cyc-g_psg_cyc));g_psg_cyc=g_z80.cyc;
         }
         g_sync_deadline=vdp_irq_asserted()?g_z80.cyc+1:g_next_line_cyc;
         g_sync_depth--;return;
     }
 #endif
+    s_from_halt=from_halt;
+    s_sync_kind=from_halt?SYNC_HALT:SYNC_NATIVE;
     advance_vdp(g_z80.cyc);
     if(g_nmi_pending){g_nmi_pending=false;take_nmi();}
     else if (vdp_irq_asserted() && g_z80.iff1 && !g_z80.ei_block)
         take_irq();
+    s_from_halt=0;
     sms_set_sync_deadline();
     g_sync_depth--;
 }
@@ -784,6 +880,7 @@ void sms_halt(void){
     while (g_z80.halted){
         g_z80.cyc = (g_sync_deadline > g_z80.cyc) ? g_sync_deadline
                                                   : g_z80.cyc + SMS_CYC_PER_LINE;
+        s_halt_sync=1;
         sms_sync();                      /* may take_irq -> clears halted */
     }
 }
@@ -883,7 +980,11 @@ static void hybrid_interpret(uint16_t addr){
     }
     state_to_hz();
     g_hz.pc = addr;
+    const int outer_in_hz = g_cpu_in_hz;
+    const uint64_t outer_base = s_hz_base;
+    g_cpu_in_hz = 1;                     /* a frame boundary here captures g_hz */
     const uint64_t base = g_z80.cyc;     /* absolute time at entry */
+    s_hz_base = base;
     g_hz.cyc = 0;                        /* rebase: g_hz.cyc counts this call only */
     g_hybrid_calls++;
     const uint16_t entry_sp = g_hz.sp;
@@ -913,9 +1014,10 @@ static void hybrid_interpret(uint16_t addr){
         uint16_t sp0 = g_hz.sp;
         uint64_t before = g_hz.cyc;
         z80_step(&g_hz); g_frame_ic++;
-        /* Account before advance_vdp: its frame limit can unwind this call. */
+        /* Account before advance_vdp: a frame boundary can suspend this call. */
         g_hybrid_cyc += g_hz.cyc - before;
         mb_interp(addr, g_hz.cyc - before);
+        s_sync_kind = SYNC_HZ;
         advance_vdp(base + g_hz.cyc);
         g_sync_deadline = g_next_line_cyc;
         int dsp = (int16_t)(g_hz.sp - sp0);
@@ -929,6 +1031,8 @@ static void hybrid_interpret(uint16_t addr){
     }
     state_from_hz();
     g_z80.cyc = base + g_hz.cyc;         /* reapply rebased absolute time */
+    g_cpu_in_hz = outer_in_hz;
+    s_hz_base = outer_base;
     /* If the routine left an IRQ asserted (e.g. VBlank latched while iff1 was
      * clear), deadline at the next instruction so native accepts it the instant
      * it becomes eligible â€” not many instructions later at the next line. This
@@ -1224,6 +1328,7 @@ void glue_init(bool is_gg, uint64_t frame_limit){
     psg_init();                          /* fresh PSG state */
     g_psg_cyc = 0;
     g_pad1 = g_pad2 = 0;                  /* controllers idle */
+    s_next_pad1 = s_next_pad2 = 0;
     g_pause_held=g_nmi_pending=false;g_nmi_count=0;
     g_mod_pulse_release=0;g_mod_transaction=false;g_mod_hook_count=g_mod_applied_count=0;
     glue_register_mod_hook("console.start-pause",console_hook_apply,console_hook_finish,NULL);
@@ -1259,14 +1364,65 @@ void glue_run_interp(void){
             (unsigned long long)g_frame);
 }
 
-void glue_run(void){
-    g_running = true;
-    if (setjmp(g_quit_env) == 0){
-        call_by_address(0x0000);         /* reset entry; runs the game */
-        /* If we get here the reset routine RETurned (unusual) - just stop. */
-    }
+/* ====================== execution: fibers + ticks ======================
+ * glue_start() prepares the game context at the reset vector; glue_tick()
+ * runs exactly one video frame of guest time (from the last frame boundary
+ * to the next) and returns; glue_host_frame() then does the host's work for
+ * that frame (scripted input, services, audio, present). Replays and rewind
+ * call glue_tick() alone. */
+static void game_entry(void *arg){
+    (void)arg;
+    if(s_entry_resume){s_entry_resume=0;resume_run();}
+    else call_by_address(0x0000);        /* reset entry; runs the game */
+    /* The reset routine RETurned (never expected): park the context. */
+    s_game_finished=1;
+#if SMSGG_FIBERS
+    for(;;)rbe_fiber_switch(s_main_fiber);
+#endif
+}
+
+bool glue_fibers_available(void){
+#if SMSGG_FIBERS
+    return true;
+#else
+    return false;
+#endif
+}
+
+#define SMS_GAME_STACK_BYTES (8u*1024u*1024u)
+bool glue_start(void){
+    s_game_finished=0;s_halt_depth=0;g_cpu_in_hz=0;
+#if SMSGG_FIBERS
+    if(!s_main_fiber&&!(s_main_fiber=rbe_fiber_convert_thread())){fprintf(stderr,"[exec] cannot convert the main thread to a fiber\n");return false;}
+    if(s_game_fiber){if(rbe_fiber_reset(s_game_fiber,game_entry,NULL)!=0)return false;}
+    else if(!(s_game_fiber=rbe_fiber_create(SMS_GAME_STACK_BYTES,SMS_GAME_STACK_BYTES,game_entry,NULL))){
+        fprintf(stderr,"[exec] cannot create the game fiber\n");return false;}
+#endif
+    g_running=true;seal_pads();
+    return true;
+}
+
+int glue_tick(void){
+#if SMSGG_FIBERS
+    if(s_game_finished)return -1;
+    seal_pads();
+    rbe_fiber_switch(s_game_fiber);
+    return s_game_finished?-1:0;
+#else
+    return -1;   /* the direct model runs the whole game inside glue_run */
+#endif
+}
+
+int glue_host_frame(void){return glue_after_tick();}
+const uint32_t *glue_render_current(void){
+    if(!g_native_output)return NULL;
+    vdp_render_frame(g_fb);return g_fb;
+}
+void glue_set_tick_silent(bool silent){s_tick_silent=silent;}
+const int16_t *glue_tick_audio(size_t *frames){*frames=s_tick_audio_frames;return s_tick_audio;}
+
+static void run_stats(void){
     mb_dump();                           /* bank-alias probe summary (env-gated) */
-    g_running = false;
     fprintf(stderr, "[timing] frames=%llu irq_taken=%llu (reentrant=%llu) "
             "irq/frame=%.2f sync_maxdepth=%d\n",
             (unsigned long long)g_frame, (unsigned long long)g_irq_taken,
@@ -1280,6 +1436,328 @@ void glue_run(void){
             g_elapsed_cyc ? 100.0 * (double)g_hybrid_cyc / (double)g_elapsed_cyc : 0.0,
             g_elapsed_cyc ? 100.0 * (double)(g_elapsed_cyc - g_hybrid_cyc) / (double)g_elapsed_cyc : 0.0);
     mmio_tally_dump();
+}
+
+void glue_finish(void){
+    g_running=false;
+    run_stats();
+}
+
+/* Whole run to the frame limit / window close, for every host that has no
+ * session loop of its own (headless capture, routes, benchmarks). */
+void glue_run(void){
+#if SMSGG_FIBERS
+    if(!glue_start())return;
+    while(glue_tick()==0)
+        if(glue_host_frame())break;
+#else
+    g_running = true;
+    if (setjmp(g_quit_env) == 0){
+        if(s_entry_resume){s_entry_resume=0;resume_run();}
+        else call_by_address(0x0000);    /* reset entry; runs the game */
+    }
+#endif
+    glue_finish();
+}
+
+/* ====================== machine state (sms_state.h) ======================
+ * One section table serves every consumer:
+ *   in-process snapshots (rollback, rewind, the cold-reset snapshot) carry
+ *     the raw execution context and the suspended game fiber, so a restore
+ *     resumes exactly where the capture was, bit for bit;
+ *   disk states carry the guest only: the architectural CPU at the frame
+ *     boundary plus every other guest section. Loading one restarts the game
+ *     context in the resume trampoline (resume_run) -- no host address is
+ *     ever written to disk.
+ * Every section is raw same-build bytes: states never cross builds (the
+ * caller stamps and checks the build identity; see sms_state.h). */
+enum { ST_CPU = 1, ST_SCHED, ST_RAM, ST_VDP, ST_PSG, ST_EXEC, ST_ARCH, ST_HALT };
+#define ST_MAGIC   0x54534753u   /* 'SGST' */
+#define ST_VERSION 1u
+#define ST_KIND_SNAP  1u
+#define ST_KIND_GUEST 2u
+
+typedef struct { uint8_t *p; size_t cap, n; int ok; } StW;
+static void stw_put(StW *w, const void *src, size_t len){
+    if(w->p){ if(w->n+len>w->cap){w->ok=0;return;} memcpy(w->p+w->n,src,len); }
+    w->n+=len;
+}
+static void stw_u32(StW *w, uint32_t v){ stw_put(w,&v,sizeof v); }
+static void stw_sec(StW *w, uint32_t tag, const void *src, size_t len){ stw_u32(w,tag); stw_u32(w,(uint32_t)len); stw_put(w,src,len); }
+
+/* Scheduler, interrupt and input latches: plain values, no pointers. */
+typedef struct {
+    uint64_t next_line, deadline, frame, elapsed, psg_cyc, nmi_count, pulse_release, irq_taken, irq_reentrant;
+    uint8_t  pad1, pad2, pause_held, nmi_pending, is_gg, mapper_cm, pad_[2];
+    int32_t  bank[3];
+} StSched;
+static void sched_get(StSched *s){
+    memset(s,0,sizeof *s);
+    s->next_line=g_next_line_cyc;s->deadline=g_sync_deadline;s->frame=g_frame;s->elapsed=g_elapsed_cyc;
+    s->psg_cyc=g_psg_cyc;s->nmi_count=g_nmi_count;s->pulse_release=g_mod_pulse_release;
+    s->irq_taken=g_irq_taken;s->irq_reentrant=g_irq_reentrant;
+    s->pad1=g_pad1;s->pad2=g_pad2;s->pause_held=g_pause_held;s->nmi_pending=g_nmi_pending;
+    s->is_gg=g_is_gg;s->mapper_cm=g_mapper_cm;for(int i=0;i<3;i++)s->bank[i]=g_bank[i];
+}
+static void sched_set(const StSched *s){
+    g_next_line_cyc=s->next_line;g_sync_deadline=s->deadline;g_frame=s->frame;g_elapsed_cyc=s->elapsed;
+    g_psg_cyc=s->psg_cyc;g_nmi_count=s->nmi_count;g_mod_pulse_release=s->pulse_release;
+    g_irq_taken=s->irq_taken;g_irq_reentrant=s->irq_reentrant;
+    g_pad1=s->pad1;g_pad2=s->pad2;g_pause_held=s->pause_held!=0;g_nmi_pending=s->nmi_pending!=0;
+    g_mapper_cm=s->mapper_cm!=0;for(int i=0;i<3;i++)set_bank(i,s->bank[i]);
+}
+
+/* The raw execution context (in-process only): both register files, which
+ * one is live, and the C-level nesting the suspended fiber stack expects. */
+typedef struct {
+    Z80State z; z80 hz; uint64_t hz_base;
+    int32_t in_hz, sync_kind, halt_sync, from_halt, sync_depth, hz_init, finished, entry_resume;
+    uint16_t dbg_pc, pad_;
+} StCpu;
+static void cpu_get(StCpu *c){
+    memset(c,0,sizeof *c);
+    c->z=g_z80;c->hz=g_hz;c->hz.read_byte=NULL;c->hz.write_byte=NULL;c->hz.port_in=NULL;c->hz.port_out=NULL;c->hz.userdata=NULL;
+    c->hz_base=s_hz_base;c->in_hz=g_cpu_in_hz;c->sync_kind=s_sync_kind;c->halt_sync=s_halt_sync;c->from_halt=s_from_halt;
+    c->sync_depth=g_sync_depth;c->hz_init=g_hz_init;c->finished=s_game_finished;c->entry_resume=s_entry_resume;c->dbg_pc=g_dbg_pc;
+}
+static void hz_bind(void){
+    g_hz.read_byte=hyb_read;g_hz.write_byte=hyb_write;g_hz.port_in=hyb_in;g_hz.port_out=hyb_out;g_hz.userdata=NULL;
+}
+static void cpu_set(const StCpu *c){
+    g_z80=c->z;g_hz=c->hz;hz_bind();s_hz_base=c->hz_base;g_cpu_in_hz=c->in_hz;s_sync_kind=c->sync_kind;
+    s_halt_sync=c->halt_sync;s_from_halt=c->from_halt;g_sync_depth=c->sync_depth;g_hz_init=c->hz_init!=0;
+    s_game_finished=c->finished;s_entry_resume=c->entry_resume;g_dbg_pc=c->dbg_pc;
+}
+
+/* The architectural CPU at the frame boundary (disk states): where the
+ * guest would continue, as a real Z80 would see it. */
+typedef struct {
+    Z80State z;            /* registers; z.cyc = absolute guest cycle */
+    uint16_t pc;           /* next instruction */
+    uint8_t  halted, iff_delay, int_pending, nmi_latched, pad_[2];
+} StArch;
+static int block_repeat_op(uint16_t pc, int *repeat){
+    if(sms_read8(pc)!=0xED)return 0;
+    uint8_t op=sms_read8((uint16_t)(pc+1));
+    switch(op){
+    case 0xB0: case 0xB8: *repeat=z80_bc(&g_z80)!=0;return 1;                               /* LDIR/LDDR */
+    case 0xB1: case 0xB9: *repeat=z80_bc(&g_z80)!=0&&!(g_z80.f&Z80_FLAG_Z);return 1;        /* CPIR/CPDR */
+    case 0xB2: case 0xBA: case 0xB3: case 0xBB: *repeat=g_z80.b!=0;return 1;                /* INIR/INDR/OTIR/OTDR */
+    default: return 0;
+    }
+}
+static void arch_get(StArch *a){
+    memset(a,0,sizeof *a);
+    if(g_cpu_in_hz){
+        /* Interpreter context: g_hz is the whole architectural CPU. */
+        Z80State keep=g_z80;state_from_hz();a->z=g_z80;g_z80=keep;
+        a->z.cyc=s_hz_base+g_hz.cyc;a->z.ei_block=0;
+        a->pc=g_hz.pc;a->halted=g_hz.halted;a->iff_delay=g_hz.iff_delay;
+        a->int_pending=g_hz.int_pending;a->nmi_latched=g_hz.nmi_pending;
+        return;
+    }
+    a->z=g_z80;a->z.ei_block=0;
+    if(s_sync_kind==SYNC_HALT){
+        /* Inside sms_halt: HALT executed, waiting for an interrupt. */
+        a->pc=(uint16_t)(g_dbg_pc+1);a->halted=1;return;
+    }
+    int repeat=0;
+    if(block_repeat_op(g_dbg_pc,&repeat)){
+        /* Post-iteration sync of a repeating block op: the iteration's effect
+         * and cost are in; it re-executes while its condition holds. */
+        a->pc=repeat?g_dbg_pc:(uint16_t)(g_dbg_pc+2);return;
+    }
+    /* Pre-body sync: the instruction at g_dbg_pc has not run; only its
+     * refresh increment was applied ahead of the tick. */
+    uint8_t op=sms_read8(g_dbg_pc);
+    unsigned inc=(op==0xCB||op==0xED||op==0xDD||op==0xFD)?2u:1u;
+    a->z.r=(uint8_t)((a->z.r&0x80)|((a->z.r-inc)&0x7f));
+    a->pc=g_dbg_pc;
+}
+
+/* Resume trampoline: run a loaded disk state from its architectural PC.
+ * The interpreter steps the interrupted routine; at every PC that has a
+ * recompiled entry for the live banks it hands over to native code, which
+ * runs to that routine's RET, and continues at the popped return address --
+ * the function-boundary bridge, never per-instruction translation. The
+ * outermost frames of the saved call chain stay interpreted (a few
+ * instructions per frame); everything they call runs native. */
+static void halt_frame_fixup(uint16_t slot, uint16_t *pc){
+    if(s_halt_depth>0&&s_halt_frames[s_halt_depth-1].sp==slot&&s_halt_frames[s_halt_depth-1].pc==*pc){
+        *pc=(uint16_t)(*pc+1);s_halt_depth--;
+    }
+}
+static void resume_run(void){
+    if(!g_hz_init){z80_init(&g_hz);g_hz_init=true;}
+    hz_bind();
+    g_cpu_in_hz=1;
+    bool after_ei=false;
+    for(;;){
+        if(!after_ei&&!g_hz.halted&&!g_hz.int_pending&&!g_hz.nmi_pending&&!g_hz.iff_delay){
+            uint16_t pc=g_hz.pc;
+            Z80State keep=g_z80;
+            state_from_hz();g_z80.cyc=s_hz_base+g_hz.cyc;g_cpu_in_hz=0;sms_set_sync_deadline();
+            if(call_by_address_native(pc)){
+                uint16_t slot=(uint16_t)(g_z80.sp-2),ret=sms_read16(slot);
+                halt_frame_fixup(slot,&ret);
+                state_to_hz();g_hz.pc=ret;s_hz_base=g_z80.cyc;g_hz.cyc=0;g_cpu_in_hz=1;
+                continue;
+            }
+            g_z80=keep;g_cpu_in_hz=1;
+        }
+        if(g_nmi_pending){g_nmi_pending=false;g_nmi_count++;z80_gen_nmi(&g_hz);}
+        if(vdp_irq_asserted()&&g_hz.iff1&&!g_hz.int_pending)z80_gen_int(&g_hz,0xFF);
+        after_ei=sms_read8(g_hz.pc)==0xFB&&!g_hz.halted;
+        uint16_t sp0=g_hz.sp;
+        z80_step(&g_hz);g_frame_ic++;
+        if(g_hz.sp==(uint16_t)(sp0+2))halt_frame_fixup(sp0,&g_hz.pc);
+        s_sync_kind=SYNC_HZ;
+        advance_vdp(s_hz_base+g_hz.cyc);
+        g_sync_deadline=g_next_line_cyc;
+        if(g_hz.cyc>(1ul<<30)){s_hz_base+=g_hz.cyc;g_hz.cyc=0;}
+    }
+}
+
+static size_t state_write(StW *w, unsigned kind){
+    StSched sched;sched_get(&sched);
+    stw_u32(w,ST_MAGIC);stw_u32(w,ST_VERSION);stw_u32(w,kind);stw_u32(w,(uint32_t)g_rom_crc);
+    if(kind==ST_KIND_SNAP){
+        StCpu cpu;cpu_get(&cpu);stw_sec(w,ST_CPU,&cpu,sizeof cpu);
+    } else {
+        StArch arch;arch_get(&arch);stw_sec(w,ST_ARCH,&arch,sizeof arch);
+    }
+    stw_sec(w,ST_SCHED,&sched,sizeof sched);
+    stw_sec(w,ST_RAM,g_ram,sizeof g_ram);
+    stw_sec(w,ST_VDP,&g_vdp,sizeof g_vdp);
+    {   size_t n=psg_rb_save(NULL,0);
+        stw_u32(w,ST_PSG);stw_u32(w,(uint32_t)n);
+        if(w->p){ if(w->n+n>w->cap||psg_rb_save(w->p+w->n,n)!=n)w->ok=0; }
+        w->n+=n; }
+    {   struct { int32_t depth; struct { uint16_t sp, pc; } f[SMS_HALT_FRAMES]; } h;
+        memset(&h,0,sizeof h);h.depth=s_halt_depth;
+        for(int i=0;i<SMS_HALT_FRAMES;i++){h.f[i].sp=s_halt_frames[i].sp;h.f[i].pc=s_halt_frames[i].pc;}
+        stw_sec(w,ST_HALT,&h,sizeof h); }
+#if SMSGG_FIBERS
+    if(kind==ST_KIND_SNAP){
+        size_t n=s_game_fiber?rbe_fiber_snapshot_bound(s_game_fiber):0;
+        stw_u32(w,ST_EXEC);stw_u32(w,(uint32_t)n);
+        if(w->p&&n){ if(w->n+n>w->cap||rbe_fiber_snapshot_save(s_game_fiber,w->p+w->n,n)!=n)w->ok=0; }
+        w->n+=n;
+    }
+#endif
+    return w->ok?w->n:0;
+}
+
+size_t glue_snap_bound(void){ StW w={NULL,0,0,1}; return state_write(&w,ST_KIND_SNAP); }
+size_t glue_snap_save(void *dst, size_t cap){ StW w={(uint8_t*)dst,cap,0,1}; return dst?state_write(&w,ST_KIND_SNAP):0; }
+size_t glue_state_save_guest(void *dst, size_t cap){ StW w={(uint8_t*)dst,cap,0,1}; return state_write(&w,ST_KIND_GUEST); }
+
+/* Parse and validate everything first; apply only a complete, well-formed
+ * state (a refused load leaves the running machine untouched). */
+typedef struct { const uint8_t *p; uint32_t n; } StSec;
+static int state_parse(const void *src, size_t len, unsigned kind, StSec sec[ST_HALT+1]){
+    const uint8_t *p=(const uint8_t*)src;size_t o=16;uint32_t h[4];
+    memset(sec,0,sizeof(StSec)*(ST_HALT+1));
+    if(!src||len<16)return 0;
+    memcpy(h,p,16);
+    if(h[0]!=ST_MAGIC||h[1]!=ST_VERSION||h[2]!=kind||h[3]!=g_rom_crc)return 0;
+    while(o+8<=len){
+        uint32_t tag,n;memcpy(&tag,p+o,4);memcpy(&n,p+o+4,4);o+=8;
+        if(n>len-o||tag<ST_CPU||tag>ST_HALT||sec[tag].p)return 0;
+        sec[tag].p=p+o;sec[tag].n=n;o+=n;
+    }
+    if(o!=len)return 0;
+    if(sec[ST_SCHED].n!=sizeof(StSched)||sec[ST_RAM].n!=sizeof g_ram||sec[ST_VDP].n!=sizeof g_vdp||!sec[ST_PSG].p
+       ||sec[ST_HALT].n!=sizeof(int32_t)+SMS_HALT_FRAMES*2*sizeof(uint16_t))return 0;
+    if(kind==ST_KIND_SNAP?(sec[ST_CPU].n!=sizeof(StCpu)||!sec[ST_EXEC].p):(sec[ST_ARCH].n!=sizeof(StArch)))return 0;
+    StSched s;memcpy(&s,sec[ST_SCHED].p,sizeof s);
+    if((s.is_gg!=0)!=g_is_gg)return 0;
+    int32_t depth;memcpy(&depth,sec[ST_HALT].p,sizeof depth);
+    if(depth<0||depth>SMS_HALT_FRAMES)return 0;
+    return 1;
+}
+static void state_apply_rest(StSec sec[ST_HALT+1]){
+    StSched s;memcpy(&s,sec[ST_SCHED].p,sizeof s);sched_set(&s);
+    memcpy(g_ram,sec[ST_RAM].p,sizeof g_ram);
+    memcpy(&g_vdp,sec[ST_VDP].p,sizeof g_vdp);
+    {   const uint8_t *q=sec[ST_HALT].p;int32_t depth;memcpy(&depth,q,4);q+=4;s_halt_depth=depth;
+        for(int i=0;i<SMS_HALT_FRAMES;i++){memcpy(&s_halt_frames[i].sp,q,2);memcpy(&s_halt_frames[i].pc,q+2,2);q+=4;} }
+    s_next_pad1=g_pad1;s_next_pad2=g_pad2;
+    s_tick_audio_frames=0;
+}
+
+int glue_snap_load(const void *src, size_t len){
+    StSec sec[ST_HALT+1];
+    if(!state_parse(src,len,ST_KIND_SNAP,sec))return 0;
+#if SMSGG_FIBERS
+    if(!s_game_fiber)return 0;
+    /* Transactional: the PSG validates its blob (untouched on refusal), the
+     * fiber blob is checked against this fiber's mapping; a refused fiber
+     * puts the PSG back, so nothing changes unless both are accepted. */
+    uint8_t psg_old[4096];size_t psg_n=psg_rb_save(NULL,0);
+    if(psg_n>sizeof psg_old||psg_rb_save(psg_old,sizeof psg_old)!=psg_n)return 0;
+    if(!psg_rb_load(sec[ST_PSG].p,sec[ST_PSG].n))return 0;
+    if(rbe_fiber_snapshot_load(s_game_fiber,sec[ST_EXEC].p,sec[ST_EXEC].n)!=0){psg_rb_load(psg_old,psg_n);return 0;}
+#else
+    return 0;
+#endif
+    state_apply_rest(sec);
+    StCpu c;memcpy(&c,sec[ST_CPU].p,sizeof c);cpu_set(&c);
+    return 1;
+}
+
+int glue_state_load_guest(const void *src, size_t len){
+    StSec sec[ST_HALT+1];
+    if(!state_parse(src,len,ST_KIND_GUEST,sec))return 0;
+#if SMSGG_FIBERS
+    if(!s_game_fiber)return 0;
+    if(!psg_rb_load(sec[ST_PSG].p,sec[ST_PSG].n))return 0;   /* validates; untouched on refusal */
+    state_apply_rest(sec);
+    StArch a;memcpy(&a,sec[ST_ARCH].p,sizeof a);
+    g_z80=a.z;g_z80.ei_block=0;
+    if(!g_hz_init){z80_init(&g_hz);g_hz_init=true;}
+    state_to_hz();hz_bind();
+    g_hz.pc=a.pc;g_hz.halted=a.halted!=0;g_hz.iff_delay=a.iff_delay;
+    g_hz.int_pending=a.int_pending!=0;g_hz.nmi_pending=a.nmi_latched!=0;g_hz.int_data=0xFF;
+    s_hz_base=a.z.cyc;g_hz.cyc=0;g_cpu_in_hz=1;g_sync_depth=0;s_halt_sync=s_from_halt=0;
+    s_sync_kind=SYNC_HZ;s_game_finished=0;s_entry_resume=1;
+    rbe_fiber_reset(s_game_fiber,game_entry,NULL);
+    return 1;
+#else
+    (void)sec;return 0;   /* no fiber backend: states unavailable (glue_fibers_available) */
+#endif
+}
+
+/* Digest: FNV-1a 64 per part over canonical bytes (the PSG reports its own
+ * canonical hash), the master folds the parts. Address-free: the execution
+ * fiber is represented by the CPU context it resumes into, never its stack. */
+static uint64_t fnv64(uint64_t h, const void *p, size_t n){
+    const uint8_t *b=(const uint8_t*)p;
+    for(size_t i=0;i<n;i++){h^=b[i];h*=1099511628211ull;}
+    return h;
+}
+void glue_state_digest(SmsStateDigest *d){
+    const uint64_t basis=1469598103934665603ull;
+    memset(d,0,sizeof *d);
+    StArch a;arch_get(&a);
+    uint64_t c=basis;
+    c=fnv64(c,&a.z.a,8);c=fnv64(c,&a.z.a_,8);c=fnv64(c,&a.z.ix,2);c=fnv64(c,&a.z.iy,2);c=fnv64(c,&a.z.sp,2);
+    c=fnv64(c,&a.z.wz,2);c=fnv64(c,&a.z.i,1);c=fnv64(c,&a.z.r,1);
+    {uint8_t f[4]={(uint8_t)a.z.iff1,(uint8_t)a.z.iff2,a.z.im,(uint8_t)a.halted};c=fnv64(c,f,4);}
+    c=fnv64(c,&a.pc,2);c=fnv64(c,&a.z.cyc,8);
+    d->part[SMS_STATE_PART_CPU]=c;
+    StSched s;sched_get(&s);s.irq_taken=s.irq_reentrant=0;
+    d->part[SMS_STATE_PART_SCHED]=fnv64(basis,&s,sizeof s);
+    d->part[SMS_STATE_PART_RAM]=fnv64(basis,g_ram,sizeof g_ram);
+    d->part[SMS_STATE_PART_VDP]=fnv64(basis,&g_vdp,sizeof g_vdp);
+    d->part[SMS_STATE_PART_PSG]=psg_state_hash();
+    uint64_t m=basis;
+    for(int i=0;i<SMS_STATE_PART_COUNT;i++)m=fnv64(m,&d->part[i],sizeof d->part[i]);
+    d->master=m;
+}
+const char *glue_state_part_name(int part){
+    static const char *const n[SMS_STATE_PART_COUNT]={"cpu","sched","ram","vdp","psg"};
+    return part>=0&&part<SMS_STATE_PART_COUNT?n[part]:"?";
 }
 
 #ifdef SMS_CYC_WATCH
@@ -1327,19 +1805,17 @@ void     glue_set_vdp_trace(const char *path){
 }
 void     glue_set_frame_callback(int (*cb)(const uint32_t *fb, int w, int h)){ g_frame_cb = cb; vdp_enable_raster(g_frame_cb || g_dump_path); }
 void     glue_set_audio_sink(void (*sink)(const int16_t *stereo_frames, size_t frame_count)){
-    g_audio_sink = sink;
-    g_psg_cyc = g_z80.cyc;   /* start metering audio from "now" */
+    g_audio_sink = sink;     /* host only: the PSG itself always runs */
 }
 uint32_t glue_audio_sample_rate(void){ return psg_sample_rate(); }
 double   glue_frame_rate(void){ return (double)SMS_Z80_HZ / (double)SMS_CYC_PER_FRAME; }
-void     glue_set_pad1(uint8_t pressed){
-    bool held=(pressed&SMS_PAD_START)!=0;
-    if(!g_is_gg&&held&&!g_pause_held){g_nmi_pending=true;g_sync_deadline=g_z80.cyc+1;}
-    g_pause_held=held;g_pad1=pressed;
-}
-uint8_t  glue_get_pad1(void){return g_pad1;}
+/* A request for the next tick: seal_pads() applies it at the tick start
+ * (the same guest instant the old immediate write reached, since nothing
+ * runs between a frame boundary and the next tick). */
+void     glue_set_pad1(uint8_t pressed){s_next_pad1=pressed;}
+uint8_t  glue_get_pad1(void){return s_next_pad1;}
 uint64_t glue_nmi_count(void){return g_nmi_count;}
-void     glue_set_pad2(uint8_t pressed){ g_pad2 = pressed; }
+void     glue_set_pad2(uint8_t pressed){ s_next_pad2 = pressed; }
 void     glue_set_input_cb(uint8_t (*cb)(uint64_t frame)){ g_input_cb = cb; }
 uint64_t glue_frame_count(void){ return g_frame; }
 uint32_t glue_rom_crc32(void){ return g_rom_crc; }

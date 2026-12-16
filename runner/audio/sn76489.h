@@ -49,5 +49,11 @@ void   psg_reset_leftover(void);
 void psg_dump_state_text(FILE *f);   /* measurement: labeled latched-register dump */
 int psg_save_state(FILE *f);
 int psg_load_state(FILE *f);
+/* In-memory rollback snapshot (sega-psg-core rb profile): bytes written, or
+ * with out==NULL the exact size; load returns 1 and leaves the chip untouched
+ * on a malformed blob. psg_state_hash digests the canonical chip state. */
+size_t psg_rb_save(void *out, size_t cap);
+int    psg_rb_load(const void *in, size_t size);
+uint64_t psg_state_hash(void);
 
 #endif

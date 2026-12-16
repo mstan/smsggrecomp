@@ -15,6 +15,9 @@ uint32_t psg_sample_rate(void){return SMS_Z80_HZ/16;}
 void psg_reset_leftover(void){sega_psg_reset_leftover(chip);}
 int psg_save_state(FILE *f){return sega_psg_save(chip,f);}
 int psg_load_state(FILE *f){return sega_psg_load(chip,f);}
+size_t psg_rb_save(void *o,size_t n){return sega_psg_rb_save(chip,o,n);}
+int psg_rb_load(const void *i,size_t n){return sega_psg_rb_load(chip,i,n);}
+uint64_t psg_state_hash(void){return sega_psg_state_hash(chip);}
 void psg_dump_state_text(FILE *f){
  char text[1024];int n=sega_psg_state_dump(chip,text,sizeof text);if(n)fwrite(text,1,(size_t)n,f);
 }
