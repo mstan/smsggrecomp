@@ -49,11 +49,13 @@ function(sms_add_game TARGET)
     option(SMSGG_ENABLE_GPU "Enable faithful GPU internal resolution" ON)
     option(SMSGG_NATIVE_EXECUTION "Use qualified native CPU and PSG jobs" ON)
     option(SMSGG_REFERENCE_VDP "Use the scalar reference VDP" OFF)
-    # Netplay (recomp-net, rollback over rbengine) is built in by default so
-    # every title inherits it; it needs the exec-fiber backend (rbengine
-    # retcomm_rbengine_fiber) and is left out, said loudly, where that backend
-    # does not exist. ICE (libjuice) carries online peer-to-peer matches.
-    option(SMSGG_NETPLAY "Build netplay (recomp-net + rbengine rollback)" ON)
+    # Netplay (recomp-net, rollback over rbengine) is implemented but off by
+    # default (owner, 2026-12-16: SMS/GG has never shipped netplay; leave it
+    # disabled for now). -DSMSGG_NETPLAY=ON builds it; it needs the exec-fiber
+    # backend (rbengine retcomm_rbengine_fiber) and is left out, said loudly,
+    # where that backend does not exist. ICE (libjuice) carries online
+    # peer-to-peer matches.
+    option(SMSGG_NETPLAY "Build netplay (recomp-net + rbengine rollback)" OFF)
     option(SMSGG_NETPLAY_ICE "Build the recomp-net ICE transport for online matches" ON)
     set(SMSGG_OPTIMIZATION "O2" CACHE STRING "Native compiler optimization")
     set_property(CACHE SMSGG_OPTIMIZATION PROPERTY STRINGS O1 O2 O3)

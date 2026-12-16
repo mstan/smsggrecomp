@@ -95,7 +95,8 @@ so one section table (`runner/sms_state.h`) serves every snapshot consumer:
   takes over at the next recompiled entry.
 - **Rewind** (hold `F8`) keeps in-process snapshots in rbengine's tick ring
   (Settings > Rewind: on/off, buffer, interval).
-- **Netplay** (launcher Netplay page: online lobby, LAN, Direct IP; two seats)
+- **Netplay** (off by default; build with `-DSMSGG_NETPLAY=ON`. Launcher
+  Netplay page: online lobby, LAN, Direct IP; two seats)
   is recomp-net's rollback driver over the same snapshots. CPU features,
   backends and the qualified profile are exchanged once before frame 0 with
   the exact build/ROM/configuration identity; a mismatch refuses the match.
