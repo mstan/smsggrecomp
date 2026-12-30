@@ -21,13 +21,19 @@ extern "C" {
 namespace {
 namespace fs=std::filesystem;
 struct Plan {
- std::string id,name,description,descriptor_sha,target_sha,donor_sha,space,source_path;
+ std::string id,name,description,descriptor_sha,target_sha,donor_sha,space,source_path,root;
  size_t donor_size=0,source_offset=0,target_offset=0,size=0;
  std::vector<unsigned char> expected,replacement;
  std::vector<std::string> hooks;
  bool enabled=false,verified=false;
 };
 std::vector<Plan> plans;
+/* Presentation-only trusted callbacks. They never write guest bytes, so a
+ * [[hook]] id registered here stays out of the mod transaction and out of the
+ * content-plan identity that save states and netplay are bound to. */
+struct Presentation {std::string id,extensions;SmsContentPresentationHook hook;void *user;};
+std::vector<Presentation> presentations;
+int presentation(const std::string& id){for(size_t i=0;i<presentations.size();i++)if(presentations[i].id==id)return (int)i;return -1;}
 std::string error,prepared_original;
 bool loaded=false,catalog_failed=false;
 bool fail(const std::string& why){error=why;return false;}
@@ -43,6 +49,24 @@ std::string text(toml_table_t *table,const char *key){auto value=toml_string_in(
 bool number(toml_table_t *table,const char *key,size_t& out){auto value=toml_int_in(table,key);if(!value.ok||value.u.i<0)return false;out=(size_t)value.u.i;return true;}
 int nibble(char c){return c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:-1;}
 bool decode(const std::string& input,std::vector<unsigned char>& out){if(input.empty()||(input.size()&1)||input.size()>8192)return false;out.resize(input.size()/2);for(size_t i=0;i<out.size();i++){int a=nibble(input[2*i]),b=nibble(input[2*i+1]);if(a<0||b<0)return false;out[i]=(unsigned char)((a<<4)|b);}return true;}
+/* A data file a presentation callback may read beside overlay.toml: a short
+ * relative path of plain name segments with one of its declared extensions. */
+bool data_path(const std::string& name){
+ if(name.empty()||name.size()>120)return false;
+ size_t start=0,depth=0;
+ for(size_t i=0;i<=name.size();i++){
+  if(i<name.size()&&name[i]!='/'){unsigned char c=(unsigned char)name[i];if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='.'||c=='-'||c=='_'))return false;continue;}
+  if(i==start||name[start]=='.'||++depth>4)return false;
+  start=i+1;
+ }
+ return true;
+}
+bool data_name(const std::string& name,const std::string& extensions){
+ if(!data_path(name))return false;
+ auto dot=name.rfind('.');if(dot==std::string::npos||dot<name.rfind('/')+1)return false;
+ std::string extension=name.substr(dot+1),list=","+extensions+",";
+ return !extension.empty()&&list.find(","+extension+",")!=std::string::npos;
+}
 bool parse(const fs::path& path,Plan& plan){
  std::vector<unsigned char> raw;if(!read(path,raw,32768))return false;plan.descriptor_sha=hash(raw.data(),raw.size());raw.push_back(0);
  char why[256];toml_table_t *root=toml_parse((char*)raw.data(),why,sizeof why);if(!root)return fail("Invalid overlay.toml");
@@ -84,7 +108,7 @@ extern "C" void sms_content_load(void) try {
   if(ec){catalog_failed=true;break;}
   if(plans.size()>=16||++visited>64){catalog_failed=true;error="Content catalog exceeds the supported profile";break;}
   if(!entry.is_directory(ec)||entry.is_symlink(ec)){catalog_failed=true;error="Unexpected content catalog entry";continue;}
-  Plan plan;if(parse(entry.path()/"overlay.toml",plan)&&!find(plan.id.c_str()))plans.push_back(std::move(plan));else catalog_failed=true;
+  Plan plan;if(parse(entry.path()/"overlay.toml",plan)&&!find(plan.id.c_str())){plan.root=entry.path().generic_string();plans.push_back(std::move(plan));}else catalog_failed=true;
  }
  if(ec){catalog_failed=true;error="Content catalog read failed";}
  std::sort(plans.begin(),plans.end(),[](const Plan& a,const Plan& b){return a.id<b.id;});
@@ -98,14 +122,40 @@ extern "C" int sms_content_get(size_t i,SmsContentInfo *out) try {sms_content_lo
 extern "C" int sms_content_install(const char *archive) try {
  sms_content_load();if(!archive||plans.size()>=16)return fail("Content package limit reached");std::vector<unsigned char> data;if(!read(fs::u8path(archive),data,16*1024*1024))return 0;
  std::vector<recomp::mods::ZipEntry> entries;if(!recomp::mods::parse_zip(data,entries,&error))return 0;
- if(entries.size()!=1||entries[0].name!="overlay.toml"||entries[0].size>32768)return fail("An SMS/GG descriptor package contains exactly overlay.toml; retail assets stay in the original image");
+ const char *profile="An SMS/GG descriptor package contains exactly overlay.toml; retail assets stay in the original image";
+ /* Data files are admitted only for a presentation callback this build
+  * provides, and only with the extensions that callback declared. */
+ std::string extensions;for(const auto& p:presentations){if(!extensions.empty())extensions+=",";extensions+=p.extensions;}
+ size_t descriptors=0;
+ for(const auto& entry:entries){
+  if(entry.name=="overlay.toml"&&!entry.directory){if(entry.size>32768||descriptors++)return fail(profile);}
+  else if(extensions.empty()||entries.size()>65)return fail(profile);
+  else if(entry.directory){if(entry.name.empty()||entry.name.back()!='/'||!data_path(entry.name.substr(0,entry.name.size()-1)))return fail(profile);}
+  else if(!data_name(entry.name,extensions))return fail(profile);
+ }
+ if(descriptors!=1)return fail(profile);
  std::string archive_sha=hash(data.data(),data.size());fs::path destination=fs::path("smsgg-mods/installed")/archive_sha;
  std::error_code ec;if(fs::exists(destination,ec))return fail("This content package is already installed");if(ec)return fail("Cannot inspect content package destination");
  /* Exactly one known descriptor file can be created here. Invalid imports
   * remove only that newly owned file and its empty directory, never recurse. */
- auto discard=[&]{std::error_code cleanup;fs::remove(destination/"overlay.toml",cleanup);if(cleanup)catalog_failed=true;cleanup.clear();fs::remove(destination,cleanup);if(cleanup)catalog_failed=true;};
+ auto discard=[&]{
+  std::vector<fs::path> folders;
+  for(const auto& entry:entries){
+   if(!entry.directory){std::error_code cleanup;fs::remove(destination/fs::u8path(entry.name),cleanup);if(cleanup)catalog_failed=true;}
+   for(auto slash=entry.name.rfind('/');slash!=std::string::npos&&slash;slash=entry.name.rfind('/',slash-1))folders.push_back(destination/fs::u8path(entry.name.substr(0,slash)));
+  }
+  /* Deepest first; only folders this import made and emptied are removed. */
+  std::sort(folders.begin(),folders.end(),[](const fs::path& a,const fs::path& b){return a.native().size()>b.native().size();});
+  for(const auto& folder:folders){std::error_code cleanup;fs::remove(folder,cleanup);}
+  std::error_code cleanup;fs::remove(destination,cleanup);if(cleanup)catalog_failed=true;
+ };
  if(!recomp::mods::extract_zip(data,entries,destination,&error)){discard();return 0;}
  Plan plan;if(!parse(destination/"overlay.toml",plan)){discard();return 0;}
+ if(entries.size()>1){
+  bool wanted=false;for(const auto& hook:plan.hooks)if(presentation(hook)>=0)wanted=true;
+  if(!wanted){discard();return fail(profile);}
+ }
+ plan.root=destination.generic_string();
  if(find(plan.id.c_str())){discard();return fail("A content package with this ID is already installed");}
  plans.push_back(std::move(plan));std::sort(plans.begin(),plans.end(),[](const Plan& a,const Plan& b){return a.id<b.id;});return save();
 }catch(...){return fail("Content package import failed");}
@@ -120,15 +170,36 @@ extern "C" int sms_content_prepare(const char *original) try {
 }catch(...){return fail("Content preparation failed");}
 extern "C" int sms_content_apply(rmod_context *context,const rmod_engine *engine,unsigned char identity[32]) try {
  std::vector<rmod_patch> patches;std::vector<rmod_hook> hooks;std::string ticket;
+ std::vector<const Plan *> shown(presentations.size(),nullptr);
  for(const auto& p:plans)if(p.enabled){
   if(p.target_sha!=prepared_original||(p.size&&!p.verified))return fail("Content preparation does not match this loaded game");
+  bool simulation=p.size!=0;
+  for(const auto& hook:p.hooks){
+   int slot=presentation(hook);
+   if(slot<0){simulation=true;hooks.push_back({hook.c_str()});continue;}
+   if(shown[(size_t)slot])return fail("Two enabled content packages request the same presentation feature");
+   shown[(size_t)slot]=&p;
+  }
+  if(!simulation)continue;
   ticket+=p.id+"\n"+p.descriptor_sha+"\n"+p.donor_sha+"\n";
   if(p.size)patches.push_back({p.space.c_str(),p.target_offset,p.expected.data(),p.replacement.data(),p.size});
-  for(const auto& hook:p.hooks)hooks.push_back({hook.c_str()});
  }
- if(ticket.empty())return 1;
- auto fingerprint=hash(ticket.data(),ticket.size());if(!rmod_bind_plan(context,g_game_spec.short_name,prepared_original.c_str(),fingerprint.c_str()))return fail(rmod_error(context));
- int result=rmod_apply(context,patches.data(),patches.size(),hooks.data(),hooks.size(),engine,identity);
- if(result!=1)error=rmod_error(context);return result;
+ if(!ticket.empty()){
+  auto fingerprint=hash(ticket.data(),ticket.size());if(!rmod_bind_plan(context,g_game_spec.short_name,prepared_original.c_str(),fingerprint.c_str()))return fail(rmod_error(context));
+  int result=rmod_apply(context,patches.data(),patches.size(),hooks.data(),hooks.size(),engine,identity);
+  if(result!=1){error=rmod_error(context);return result;}
+ }
+ /* After the transaction: each presentation callback learns its enabled
+  * package, or that there is none. */
+ for(size_t i=0;i<presentations.size();i++)presentations[i].hook(presentations[i].user,shown[i]?shown[i]->root.c_str():nullptr);
+ return 1;
 }catch(...){return fail("Content activation failed before publication");}
+extern "C" int sms_content_register_presentation_hook(const char *id,SmsContentPresentationHook hook,void *user,const char *extensions) try {
+ if(!id||!id_ok(id)||!hook||presentations.size()>=4)return 0;
+ std::string list=extensions?extensions:"";
+ if(!std::all_of(list.begin(),list.end(),[](unsigned char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c==',';}))return 0;
+ int slot=presentation(id);
+ if(slot>=0){presentations[(size_t)slot]={id,list,hook,user};return 1;}
+ presentations.push_back({id,list,hook,user});return 1;
+}catch(...){return 0;}
 extern "C" const char *sms_content_error(void){return error.c_str();}

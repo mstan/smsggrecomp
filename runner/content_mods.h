@@ -18,6 +18,16 @@ int sms_content_import(const char *id,const char *original_image);
 int sms_content_prepare(const char *original_game_image);
 int sms_content_apply(rmod_context *,const rmod_engine *,unsigned char identity[32]);
 const char *sms_content_error(void);
+/* Presentation-only trusted callbacks, registered before the catalog is used.
+ * A [[hook]] id registered here is not a simulation hook: it never enters the
+ * mod transaction or the content-plan identity. sms_content_apply calls it
+ * once after the transaction, with the installed directory of the enabled
+ * package that names it or NULL when there is none. `extensions` is a
+ * comma-separated list of data-file extensions such a package may carry
+ * beside overlay.toml. Unregistered ids keep the ordinary rule: the engine
+ * rejects them and the plan rolls back. */
+typedef int (*SmsContentPresentationHook)(void *user,const char *package_root);
+int sms_content_register_presentation_hook(const char *id,SmsContentPresentationHook hook,void *user,const char *extensions);
 #ifdef __cplusplus
 }
 #endif

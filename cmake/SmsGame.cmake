@@ -23,6 +23,8 @@ if(SMSGG_STANDARD_REVIEW AND NOT _smsgg_developer)
 endif()
 set(RECOMP_DIAGNOSTICS_REVIEW ${SMSGG_STANDARD_REVIEW} CACHE BOOL "Developer review facade" FORCE)
 set(RECOMP_DIAGNOSTICS_BUILD_PURPOSE ${SMSGG_BUILD_PURPOSE} CACHE STRING "Diagnostics purpose" FORCE)
+# Optional and off by default; see docs/VISUAL_REMIX.md.
+include("${CMAKE_CURRENT_LIST_DIR}/SmsVisualRemix.cmake")
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=./"
         "-ffile-prefix-map=${_smsgg_engine_root}/=smsggrecomp/"
@@ -168,6 +170,7 @@ function(sms_add_game TARGET)
             "${_engine}/external/recomp-presentation-core/include")
         target_link_libraries(smsgg_runtime PUBLIC sega-psg::core recomp-mod-core::core recomp-audio::core recomp-input::core recomp-diagnostics-core::core recomp-persistence-core::core)
         target_compile_options(smsgg_runtime PRIVATE "$<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-${SMSGG_OPTIMIZATION}>")
+        smsgg_target_visual_remix(smsgg_runtime)
         if(SMSGG_ENABLE_SDL)
             target_sources(smsgg_runtime PRIVATE "${_engine}/runner/host_sdl.c"
                 "${_engine}/external/recomp-presentation-core/src/sdl2.c")
