@@ -25,6 +25,9 @@
 #endif
 
 #include "png_write.h"
+#ifdef SMSGG_VISUAL_REMIX
+#include "sms_remix.h"
+#endif
 #if SMSGG_STANDARD_REVIEW
 #include "recomp_diagnostics/review_server.h"
 #endif
@@ -281,16 +284,44 @@ static void host_pace(void){
         if(ms>2)SDL_Delay((uint32_t)(ms-1));}
 }
 
+#ifdef SMSGG_VISUAL_REMIX
+/* Optional Visual Remix: the finished native picture goes to the remix core
+ * and its picture is shown instead. Reached only while a package is active;
+ * false keeps the ordinary presentation below. */
+static SDL_Texture *g_remix_texture;
+static int g_remix_w,g_remix_h;
+static bool host_present_remix(const uint32_t *fb,int fb_w,int fb_h){
+    const uint32_t *pixels=NULL;int w=0,h=0;
+    if(!fb||!sms_remix_frame(fb,fb_w,fb_h,g_src.x,g_src.y,g_src.w,g_src.h,&pixels,&w,&h))return false;
+    if(!g_remix_texture||w!=g_remix_w||h!=g_remix_h){
+        if(g_remix_texture)SDL_DestroyTexture(g_remix_texture);
+        g_remix_texture=SDL_CreateTexture(g_ren,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,w,h);
+        g_remix_w=w;g_remix_h=h;
+        if(!g_remix_texture)return false;
+    }
+    if(SDL_UpdateTexture(g_remix_texture,NULL,pixels,w*(int)sizeof(uint32_t))!=0)return false;
+    SDL_RenderClear(g_ren);
+    SDL_RenderCopy(g_ren,g_remix_texture,NULL,NULL);
+    SDL_RenderPresent(g_ren);
+    return true;
+}
+#endif
+
 bool host_present(const uint32_t *fb, int fb_w, int fb_h){
 #ifdef SMS_GPU
     if(g_gpu)host_gl_present(vdp_frame_jobs());else
 #endif
     {
     if (!g_presentation) return false;
+#ifdef SMSGG_VISUAL_REMIX
+    if(!sms_remix_active()||!host_present_remix(fb,fb_w,fb_h))
+#endif
+    {
     rp_sdl2_upload(g_presentation, fb, fb_w * (int)sizeof(uint32_t));
     SDL_RenderClear(g_ren);
     rp_sdl2_copy(g_presentation, rp_sdl2_texture(g_presentation), &g_src, NULL, g_src.w, g_src.h, 0);
     SDL_RenderPresent(g_ren);
+    }
     }
     (void)fb_h;
     if (g_cap_dir[0]) host_capture_frame(fb, fb_w);
@@ -305,6 +336,11 @@ bool host_present(const uint32_t *fb, int fb_w, int fb_h){
 }
 
 void host_shutdown(void){
+#ifdef SMSGG_VISUAL_REMIX
+    /* The remix context goes first, before any picture buffer or texture. */
+    sms_remix_shutdown();
+    if(g_remix_texture){SDL_DestroyTexture(g_remix_texture);g_remix_texture=NULL;}
+#endif
 #ifdef SMS_GPU
     host_gl_shutdown();
 #endif

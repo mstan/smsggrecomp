@@ -45,6 +45,12 @@ Failed activation restores guest bytes and callback private state. Native
 executable plugin loading is not supported. This is a bounded descriptor
 profile, not adoption of every shared catalog/manifest extension.
 
+A build made with `SMSGG_ENABLE_VISUAL_REMIX=ON` also registers the
+presentation callback `smsggrecomp.visual_remix`. It is off by default and
+stays out of the mod transaction and the content-plan identity. Its packages
+may carry remix data files beside `overlay.toml`. See
+[VISUAL_REMIX.md](VISUAL_REMIX.md).
+
 The CD-image provider does not match raw `.sms`/`.gg` cartridges and is not
 linked. Likewise, this change does not claim new widescreen content rendering;
 the faithful SMS viewport and Game Gear crop remain the renderer's contract.

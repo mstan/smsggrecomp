@@ -38,6 +38,9 @@
 #endif
 #ifdef SMSGG_HAVE_GAME_LAYOUT
 #include "game_spec.h"
+#ifdef SMSGG_VISUAL_REMIX
+#include "sms_remix.h"
+#endif
 #endif
 
 #include <stdio.h>
@@ -831,6 +834,9 @@ static void advance_vdp(uint64_t cyc){
     }
     while (cyc >= g_next_line_cyc){
         vdp_step_line();
+#ifdef SMSGG_VISUAL_REMIX
+        if (g_vdp.line == SMS_SCREEN_H) sms_remix_end_of_picture();
+#endif
         g_next_line_cyc += SMS_CYC_PER_LINE;
         if (g_vdp.line == 0) frame_completed();
     }

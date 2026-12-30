@@ -17,6 +17,10 @@
 #include "sms_identity.h"
 #include "retcomm_rbengine/snap_ring.h"
 #include "video/sms_vdp.h"
+#ifdef SMSGG_VISUAL_REMIX
+#include "content_mods.h"
+#include "sms_remix.h"
+#endif
 #if SMSGG_NETPLAY && defined(SMS_HAVE_SDL)
 #include "netplay/sms_host_lobby.h"
 #endif
@@ -413,6 +417,12 @@ static bool ends_with(const char *s, const char *suf){
 }
 
 int main(int argc, char **argv){
+#ifdef SMSGG_VISUAL_REMIX
+    /* Registration alone changes nothing: the callback runs only for an
+     * enabled package that names it. */
+    sms_remix_set_identity(g_game_spec.short_name,g_game_spec.display_name);
+    sms_content_register_presentation_hook(SMS_REMIX_PLUGIN_ID,sms_remix_package_hook,NULL,SMS_REMIX_DATA_EXTENSIONS);
+#endif
     sms_settings_load();
     int launcher_mode=argc==1?1:0;
     char picked_rom[1024];
@@ -654,6 +664,16 @@ play_round:
     SmsNetplayConfig netplay_cfg;sms_netplay_config_defaults(&netplay_cfg);sms_netplay_apply_env(&netplay_cfg);
     if(launcher_used)(void)sms_launcher_take_netplay(&netplay_cfg);
 #endif
+#ifdef SMSGG_VISUAL_REMIX
+    /* A remix is never active in a network match, and it needs the finished
+     * CPU picture, which the GPU internal-resolution path does not make. */
+#if SMSGG_NETPLAY
+    if(netplay_cfg.enabled)sms_remix_enter_network_match();
+#endif
+#ifdef SMS_HAVE_SDL
+    if(g_window_live&&host_uses_gpu())sms_remix_picture_unavailable();
+#endif
+#endif
     start_cpu = cpu_seconds();
     if (interp){
         fprintf(stderr,"[runner] ORACLE reference mode (superzazu interpreter)\n");
@@ -690,6 +710,9 @@ play_round:
     if(gpu_dump&&!host_dump_gpu(gpu_dump)){fprintf(stderr,"GPU dump failed\n");return 1;}
     if (g_audio_live) host_audio_shutdown();
     if (want_window) host_shutdown();
+#endif
+#ifdef SMSGG_VISUAL_REMIX
+    sms_remix_shutdown();
 #endif
     wav_close();
     if (psg_log) glue_psg_log_close();
