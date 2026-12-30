@@ -61,6 +61,7 @@ void rrmx_api_destroy(RrmxContext *ctx){
     spy.destroys++; ctx->live = 0;
     /* The host must still own what it lent when the context goes away. */
     if (spy.borrowed){ volatile uint32_t touch = spy.borrowed[0]; (void)touch; }
+    spy.borrowed = NULL;
 }
 void rrmx_api_submit_layers_2d(RrmxContext *ctx, const RrmxLayer2D *layers, size_t count){
     (void)ctx; spy.layer_calls++; spy.layer_count = count; spy.layers_null = layers == NULL;
@@ -371,7 +372,26 @@ int main(void){
         g_vdp.vram[20 * 32 + 3] ^= 0x10;
         CHECK(sms_remix_frame(fb, 256, 192, 0, 0, 256, 192, &out, &w, &h));
         CHECK(spy.sprite_count > 0);
+
+        /* The same, with the copy the runner takes after the last visible
+         * line: the list is the presented picture's, whatever came after. */
+        size_t count = spy.sprite_count; int x0 = spy.sprites[0].x, y0 = spy.sprites[0].y;
+        uint64_t hash0 = spy.sprites[0].hash64; int scroll = spy.layers[0].scroll_x;
+        sms_remix_end_of_picture();
+        put_sprite(0, 141, 60, 20); end_sprites(1);
+        g_vdp.vram[20 * 32 + 3] ^= 0x10;
+        g_vdp.reg[8] ^= 0x15;
+        for (int again = 0; again < 2; again++){    /* presented twice, as when paused */
+            CHECK(sms_remix_frame(fb, 256, 192, 0, 0, 256, 192, &out, &w, &h));
+            CHECK(spy.sprite_count == count && spy.layer_count == 3 && spy.layers[0].scroll_x == scroll);
+            CHECK(spy.sprites[0].x == x0 && spy.sprites[0].y == y0 && spy.sprites[0].hash64 == hash0);
+        }
         vdp_enable_raster(false);
+        /* A copy of another picture is never used. */
+        build_scene(false, 9);
+        put_sprite(0, 44, 64, 20);
+        CHECK(run_frame(0, 0, 256, 192, &out, &w, &h));
+        CHECK(spy.sprite_count == count && spy.sprites[0].x == x0 + 4 && spy.sprites[0].y == y0 + 4);
         free(frozen);
     }
 

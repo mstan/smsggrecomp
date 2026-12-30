@@ -49,6 +49,11 @@ int sms_remix_package_hook(void *unused, const char *package_root);
  * Fails closed. Returns the RrmxStatus value; 0 is success. */
 int sms_remix_activate_package(const char *package_root, char *error, size_t error_cap);
 
+/* The last visible line of a picture was just drawn: keep a copy of the video
+ * RAM and registers its sprites came from. Only reads the VDP, and does
+ * nothing when no package is active. */
+void sms_remix_end_of_picture(void);
+
 /* Process one finished picture: the crop_w x crop_h window at (crop_x, crop_y)
  * of an fb_w x fb_h ARGB8888 framebuffer. The input is never modified.
  * Returns false when inactive or when the core produced nothing, so ordinary

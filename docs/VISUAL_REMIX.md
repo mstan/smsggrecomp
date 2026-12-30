@@ -106,10 +106,12 @@ Rules the content-mod runtime applies:
     rebuild the picture exactly. Depth comes from hardware priority only.
   - The sprite list, read from the sprite table with the renderer's own rules
     (8x8 or 8x16, early clock, pattern bank, `$D0` terminator), with the
-    pixel-only `hash64` from the package format. The table is read after the
-    frame, so it is first checked line by line against the frame jobs. If the
-    game already wrote the next frame's table, no sprite list is sent for that
-    picture.
+    pixel-only `hash64` from the package format. Games write the next
+    picture's table before this one is presented, so while a remix is active
+    `runner/glue.c` has the adapter copy video RAM and registers after the last
+    visible line. The copy is checked line by line against the frame jobs. If a
+    game changed its sprites while the picture was drawn, no sprite list is
+    sent for that picture.
   - `is_hud` is always false. HUD rules belong in the package data.
 - Any other picture (another size or window) is a plain frame, and empty lists
   are sent so nothing stale remains.
@@ -132,7 +134,7 @@ Rules the content-mod runtime applies:
   the remix is dropped and play continues.
 - `z_plane` cannot say that layer 1 covers sprites. The base frame always
   carries the correct picture.
-- Layer scroll values are the end-of-frame scroll registers.
+- Layer scroll values are the scroll registers after the last visible line.
 - The renderer does not draw zoomed sprites, so none are listed as zoomed.
 - `--capture-out` frames and the developer review capture show the picture
   without the remix.

@@ -42,6 +42,24 @@ static uint32_t *s_staging;
 static uint32_t *s_frame;
 static size_t s_frame_capacity;
 
+/* What the sprites are read from. Games rewrite the sprite table and patterns
+ * in vertical blank, before the picture is presented, so a copy is kept from
+ * the end of the last visible line. */
+typedef struct { uint8_t vram[sizeof g_vdp.vram], reg[sizeof g_vdp.reg]; } RemixTable;
+static RemixTable s_picture_end, s_now;
+static bool s_have_picture_end;
+static const RemixTable *s_from = &s_now;
+
+static void copy_table(RemixTable *t){
+    memcpy(t->vram, g_vdp.vram, sizeof t->vram);
+    memcpy(t->reg, g_vdp.reg, sizeof t->reg);
+}
+void sms_remix_end_of_picture(void){
+    if (!g_sms_remix_context) return;
+    copy_table(&s_picture_end);
+    s_have_picture_end = true;
+}
+
 /* ---- the renderer's own decode rules (video/sms_vdp.c) ---- */
 static unsigned row_pixel(uint32_t word, unsigned x){
     unsigned b = 7 - x;
@@ -49,7 +67,7 @@ static unsigned row_pixel(uint32_t word, unsigned x){
            (((word >> (b + 16)) & 1) << 2) | (((word >> (b + 24)) & 1) << 3);
 }
 static uint32_t row_word(int tile, int py){
-    const uint8_t *p = &g_vdp.vram[(tile * 32 + py * 4) & 0x3fff];
+    const uint8_t *p = &s_from->vram[(tile * 32 + py * 4) & 0x3fff];
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 static uint32_t sprite_color(const VdpLineJob *line, unsigned c){
@@ -83,25 +101,25 @@ static void decode_planes(const VdpFrameJob *jobs, uint32_t *back, uint32_t *fro
     }
 }
 
-/* The sprite table is read after the frame; a game may already have written
- * the next frame's table. Rebuild each line's sprite job from the table and
+/* The copy may belong to another picture, or a game may have written the
+ * table while the picture was drawn. Rebuild each line's sprite job from the table and
  * require it to equal the job the picture was drawn from. */
 static bool sprites_match_picture(const VdpFrameJob *jobs){
-    unsigned r0 = g_vdp.reg[0], r1 = g_vdp.reg[1];
-    int sat = (g_vdp.reg[5] & 0x7e) << 7;
-    int sh = (r1 & 2) ? 16 : 8, base = (g_vdp.reg[6] & 4) ? 256 : 0;
+    unsigned r0 = s_from->reg[0], r1 = s_from->reg[1];
+    int sat = (s_from->reg[5] & 0x7e) << 7;
+    int sh = (r1 & 2) ? 16 : 8, base = (s_from->reg[6] & 4) ? 256 : 0;
     for (int y = 0; y < SMS_SCREEN_H; y++){
         const VdpLineJob *j = &jobs->line[y];
         if (!j->word[104][1]) continue;
         unsigned n = 0;
         for (int i = 0; i < 64; i++){
-            int raw = g_vdp.vram[(sat + i) & 0x3fff];
+            int raw = s_from->vram[(sat + i) & 0x3fff];
             if (raw == 0xd0) break;
             int sy = (raw + 1) & 255, ry = y - sy;
             if (ry < 0 || ry >= sh) continue;
-            int sx = g_vdp.vram[(sat + 128 + i * 2) & 0x3fff] - ((r0 & 8) ? 8 : 0);
+            int sx = s_from->vram[(sat + 128 + i * 2) & 0x3fff] - ((r0 & 8) ? 8 : 0);
             if (sx >= 256 || sx + 8 <= 0) continue;
-            int tile = g_vdp.vram[(sat + 129 + i * 2) & 0x3fff];
+            int tile = s_from->vram[(sat + 129 + i * 2) & 0x3fff];
             if (r1 & 2) tile &= ~1;
             if (n >= j->word[104][2] ||
                 j->word[32 + n][0] != row_word(base + tile + (ry >> 3), ry & 7) ||
@@ -116,18 +134,18 @@ static bool sprites_match_picture(const VdpFrameJob *jobs){
 /* List the sprites of the picture's window, in table order. */
 static size_t list_sprites(const VdpFrameJob *jobs, RrmxSprite2D *out, uint32_t *pixels,
                            int crop_x, int crop_y, int crop_w, int crop_h){
-    unsigned r0 = g_vdp.reg[0], r1 = g_vdp.reg[1];
-    int sat = (g_vdp.reg[5] & 0x7e) << 7;
-    int sh = (r1 & 2) ? 16 : 8, base = (g_vdp.reg[6] & 4) ? 256 : 0;
+    unsigned r0 = s_from->reg[0], r1 = s_from->reg[1];
+    int sat = (s_from->reg[5] & 0x7e) << 7;
+    int sh = (r1 & 2) ? 16 : 8, base = (s_from->reg[6] & 4) ? 256 : 0;
     size_t count = 0;
     for (int i = 0; i < 64 && count < MAX_SPRITES; i++){
-        int raw = g_vdp.vram[(sat + i) & 0x3fff];
+        int raw = s_from->vram[(sat + i) & 0x3fff];
         if (raw == 0xd0) break;
         int sy = (raw + 1) & 255;
-        int sx = g_vdp.vram[(sat + 128 + i * 2) & 0x3fff] - ((r0 & 8) ? 8 : 0);
+        int sx = s_from->vram[(sat + 128 + i * 2) & 0x3fff] - ((r0 & 8) ? 8 : 0);
         if (sx >= 256 || sx + 8 <= 0) continue;
         if (sx >= crop_x + crop_w || sx + 8 <= crop_x || sy >= crop_y + crop_h || sy + sh <= crop_y) continue;
-        int tile = g_vdp.vram[(sat + 129 + i * 2) & 0x3fff];
+        int tile = s_from->vram[(sat + 129 + i * 2) & 0x3fff];
         if (r1 & 2) tile &= ~1;
         tile += base;
         /* Colors come from the first line that drew the sprite. */
@@ -179,8 +197,14 @@ static void submit_scene(bool native, int crop_x, int crop_y, int crop_w, int cr
     const VdpFrameJob *jobs = vdp_frame_jobs();
     uint32_t *planes = s_staging, *pixels = s_staging + (size_t)PLANE_PIXELS * LAYER_COUNT;
     RrmxSprite2D sprites[MAX_SPRITES];
-    size_t count = sprites_match_picture(jobs)
-        ? list_sprites(jobs, sprites, pixels, crop_x, crop_y, crop_w, crop_h) : 0;
+    s_from = &s_picture_end;
+    bool match = s_have_picture_end && sprites_match_picture(jobs);
+    if (!match){                           /* no copy of this picture: as it is now */
+        copy_table(&s_now);
+        s_from = &s_now;
+        match = sprites_match_picture(jobs);
+    }
+    size_t count = match ? list_sprites(jobs, sprites, pixels, crop_x, crop_y, crop_w, crop_h) : 0;
     rrmx_api_submit_sprites_2d(ctx, count ? sprites : NULL, count);
 
     decode_planes(jobs, planes, planes + PLANE_PIXELS, planes + 2 * PLANE_PIXELS);
@@ -194,9 +218,9 @@ static void submit_scene(bool native, int crop_x, int crop_y, int crop_w, int cr
         layers[i].layer_id = ids[i];
         layers[i].z_plane = depth[i];
         if (ids[i] != LAYER_SPRITES){
-            /* End-of-frame scroll registers, as source = screen + scroll. */
-            layers[i].scroll_x = (int16_t)((256 - g_vdp.reg[8]) & 255);
-            layers[i].scroll_y = (int16_t)g_vdp.reg[9];
+            /* End-of-picture scroll registers, as source = screen + scroll. */
+            layers[i].scroll_x = (int16_t)((256 - s_from->reg[8]) & 255);
+            layers[i].scroll_y = (int16_t)s_from->reg[9];
         }
         layers[i].width = crop_w;
         layers[i].height = crop_h;
@@ -209,6 +233,7 @@ static void submit_scene(bool native, int crop_x, int crop_y, int crop_w, int cr
 static void release_buffers(void){
     free(s_staging); s_staging = NULL;
     free(s_frame); s_frame = NULL; s_frame_capacity = 0;
+    s_have_picture_end = false;
 }
 
 static void end_remix(const char *why){
