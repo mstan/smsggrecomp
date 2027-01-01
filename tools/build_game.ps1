@@ -14,7 +14,6 @@ $ErrorActionPreference='Stop'
 $ProjectRoot=[IO.Path]::GetFullPath($ProjectRoot)
 $buildPath=if([IO.Path]::IsPathRooted($Build)) { [IO.Path]::GetFullPath($Build) } else { Join-Path $ProjectRoot $Build }
 $tools=Join-Path $Sdl 'bin'
-$cmake=Join-Path $tools 'cmake.exe'
 $frameworkRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 function Invoke-Native([string]$Executable,[string[]]$Arguments) {
     $previousPreference=$ErrorActionPreference
@@ -23,8 +22,8 @@ function Invoke-Native([string]$Executable,[string[]]$Arguments) {
     if($nativeExit -ne 0) { throw "$Executable failed ($nativeExit)" }
 }
 . (Join-Path $frameworkRoot 'external/shared-cores/recomp-platform-core/windows/Toolchain.ps1')
-if(!(Test-Path -LiteralPath $cmake -PathType Leaf)) { throw "Missing native build tool: $cmake" }
-$compilerArgs = @(Get-RecompCompilerArgs -BinDir $tools -COnly)
+$cmake=Resolve-RecompExecutable -Name 'cmake.exe' -BinDir $tools
+$compilerArgs = @(Get-RecompCompilerArgs -BinDir $tools -COnly -Build $buildPath)
 $options=@('-S',$ProjectRoot,'-B',$buildPath,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release') + $compilerArgs + @(
     "-DCMAKE_PREFIX_PATH=$Sdl","-DSMSGG_ROOT=$frameworkRoot",('-DSMSGG_REGENERATE='+$(if($SkipRegenerate){'OFF'}else{'ON'})),
     "-DSMSGG_OPTIMIZATION=$Optimization",('-DSMSGG_ENABLE_GPU='+$(if($PortableDisplay){'OFF'}else{'ON'})),
