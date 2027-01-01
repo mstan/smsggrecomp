@@ -97,26 +97,9 @@ foreach($file in $files){
 $manifest=@($files | ForEach-Object{[ordered]@{path=$_.FullName.Substring($stage.Length+1).Replace('\','/');sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
 [IO.File]::WriteAllText((Join-Path $stage 'release-manifest.json'),($manifest|ConvertTo-Json -Depth 3),$utf8)
 if($StageOnly){Write-Host "Staged $stage";return}
-$files=@(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)
-$zip=Join-Path $OutDir "$name-windows-x64.zip";$pending="$zip.pending-$([Guid]::NewGuid().ToString('N'))"
-$archive=[IO.Compression.ZipFile]::Open($pending,[IO.Compression.ZipArchiveMode]::Create)
-try{foreach($file in $files){
-    $entry=$file.FullName.Substring($stage.Length+1).Replace('\','/')
-    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$file.FullName,$entry,[IO.Compression.CompressionLevel]::Optimal) | Out-Null
-}}finally{$archive.Dispose()}
-$archive=[IO.Compression.ZipFile]::OpenRead($pending)
-try{
-    if($archive.Entries.Count -ne $files.Count){throw 'ZIP manifest count mismatch'}
-    foreach($entry in $archive.Entries){
-        $source=Join-Path $stage $entry.FullName
-        if($entry.FullName.Contains('\') -or $entry.FullName -match '(^/|(^|/)\.\.(/|$))' -or !(Test-Path -LiteralPath $source -PathType Leaf)){throw 'Unsafe ZIP entry'}
-        $sha=[Security.Cryptography.SHA256]::Create();$stream=$entry.Open()
-        try{$actual=[BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-','')}finally{$stream.Dispose();$sha.Dispose()}
-        if($actual -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash){throw "ZIP hash mismatch: $($entry.FullName)"}
-    }
-}finally{$archive.Dispose()}
-# Preserve a previous archive until its replacement has been reopened/verified.
-if(Test-Path -LiteralPath $zip){[IO.File]::Replace($pending,$zip,$null)}else{Move-Item -LiteralPath $pending -Destination $zip}
+. (Join-Path $framework 'external/shared-cores/recomp-platform-core/windows/Archive.ps1')
+$zip=Join-Path $OutDir "$name-windows-x64.zip"
+New-VerifiedReleaseArchive $stage $zip
 # Delete only the unique owned stage, after containment/reparse/repository checks.
 $resolved=[IO.Path]::GetFullPath($stage)
 if(!$resolved.StartsWith($OutDir.TrimEnd('\','/')+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or

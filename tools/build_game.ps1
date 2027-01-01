@@ -22,11 +22,10 @@ function Invoke-Native([string]$Executable,[string[]]$Arguments) {
     finally { $ErrorActionPreference=$previousPreference }
     if($nativeExit -ne 0) { throw "$Executable failed ($nativeExit)" }
 }
-foreach($name in @('cmake.exe','ninja.exe','gcc.exe')) {
-    if(!(Test-Path -LiteralPath (Join-Path $tools $name))) { throw "Missing native build tool: $tools\$name" }
-}
-$options=@('-S',$ProjectRoot,'-B',$buildPath,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',
-    "-DCMAKE_C_COMPILER=$tools/gcc.exe","-DCMAKE_MAKE_PROGRAM=$tools/ninja.exe",
+. (Join-Path $frameworkRoot 'external/shared-cores/recomp-platform-core/windows/Toolchain.ps1')
+if(!(Test-Path -LiteralPath $cmake -PathType Leaf)) { throw "Missing native build tool: $cmake" }
+$compilerArgs = @(Get-RecompCompilerArgs -BinDir $tools -COnly)
+$options=@('-S',$ProjectRoot,'-B',$buildPath,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release') + $compilerArgs + @(
     "-DCMAKE_PREFIX_PATH=$Sdl","-DSMSGG_ROOT=$frameworkRoot",('-DSMSGG_REGENERATE='+$(if($SkipRegenerate){'OFF'}else{'ON'})),
     "-DSMSGG_OPTIMIZATION=$Optimization",('-DSMSGG_ENABLE_GPU='+$(if($PortableDisplay){'OFF'}else{'ON'})),
     ('-DSMSGG_REFERENCE_VDP='+$(if($ReferenceVDP){'ON'}else{'OFF'})),
